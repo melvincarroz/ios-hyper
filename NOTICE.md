@@ -103,6 +103,7 @@ and patched there; none of their code is kept here, except our patch files, whic
 | [ipsw](https://github.com/blacktop/ipsw) (blacktop) | MIT | Unpacking Apple's IPSW on the build machine |
 | [arm64-opencore](https://github.com/shimoku74/arm64-opencore) (shimoku74) | APSL-2.0 | `drivers/iokit/MiniIOHIDResource.cpp` and `drivers/board/hid.c` (Bluetooth keyboards), and what iOS 27 asks of IOSurface (`drivers/iokit/MiniIOSurface.cpp`) |
 | [ios-redfin](https://github.com/DenialOfGravity/ios-redfin) (DenialOfGravity) and other Darwin phone ports | MIT / APSL-2.0 | Ideas for calls, location and modem bridging, credited beside the code |
+| [data-a-live](https://github.com/yechenan/data-a-live) (yechenan, fork of ShueiTsuki/data-a-live: iOS 16 on the Xiaomi 17 Pro) | APSL-2.0 (its kernel changes: its xnu/patches and wsl/*.c), MIT (its tools, scripts, docs), BSD-2-Clause-Patent (its wsl/qcom and native_prelink, from UniXNU) | Facts only, no code: what it read off a Xiaomi 17 Pro (pandora) -- panels, framebuffer, touch, keys, backlight, amplifiers, reserved memory -- for `arch/arm64/boot/dts/pandora/` and the loader's choice between the two phones (`arch/arm64/boot/loader.c`, `src/menu_screen.c`) |
 
 Data that comes from **your** phone or from Apple is never part of this repository; the build makes it from your own
 copies: the firmware of the modem, audio DSP, Wi-Fi/Bluetooth and GPU, the UEFI drivers, the device tree, the sensor and

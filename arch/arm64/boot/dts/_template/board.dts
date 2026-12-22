@@ -283,6 +283,10 @@
 		// log-other-cpu;               // keep notes in the log partition while a kernel starts on another core
 		// uefi-charger;                // the firmware has Qualcomm's charger protocols: the loader reads the battery
 		//                              // through them and hands it to the kernel (feature "battery-uefi")
+		// dt-model = "codename";       // only when another board has the same fb-base (two phones of one SoC): a word,
+		//                              // any case, of the root "model" or "compatible" of the device tree the phone's
+		//                              // own boot loader hands over (adb shell cat /sys/firmware/devicetree/base/model).
+		//                              // Of such boards, all but one name a word; the one without is taken when none matches
 	// };
 
 	// Its UEFI, as arch/arm64/boot/mkboot.py packs it for `fastboot boot`; the build itself is in firmware/NAME/uefi/.

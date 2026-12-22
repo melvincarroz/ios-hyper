@@ -175,7 +175,7 @@ BOARD_SCHEMA = {
     'storage': {'type_guid': (str, True), 'unique_guid': (str, True), 'first_lba': (U64, True), 'last_lba': (U64, True),
                 'write_first': (U64, True)},
     'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False),
-               'no_watchdog': (bool, False), 'dsu_darwin': (U64, False)},
+               'no_watchdog': (bool, False), 'dsu_darwin': (U64, False), 'dt_model': (str, False)},
     'uefi': {'fd_base': (U64, True), 'fd_size': (int, True), 'header_version': (int, False)},
     'boot': {'fastboot_product': (str, True), 'cpus': (int, True), 'bootargs': ([str], True)},
 }
@@ -424,7 +424,9 @@ def status_text(name, board, soc):
     def line(what, state):
         out.append(f'  {what:18} {state}')
 
-    line('loader', 'known by its framebuffer' if 'fb_base' in board.get('loader', {}) else
+    line('loader', 'known by its framebuffer and the word "' + board['loader']['dt_model'] + '" in its device tree\'s model'
+         if 'dt_model' in board.get('loader', {}) else
+         'known by its framebuffer' if 'fb_base' in board.get('loader', {}) else
          "the loader's fallback (the emulator)" if 'loader' in board else
          'no [loader] section: started by another loader, or not yet (Documentation/porting.md, step 3)')
     line('backlight', {'dcs': 'the panel takes MIPI DCS brightness (backlight=1 looks, backlight=2 writes)',
@@ -941,11 +943,28 @@ def load(problems=None):
     if len(fallbacks) > 1:
         problems.add('devices', 'more than one board with [loader] and no fb_base (' + ', '.join(fallbacks) +
                      '): the loader tells boards apart by it, and only the emulator goes without')
+    # Boards whose firmware reports the same framebuffer (two phones of one SoC and one memory map) are told apart by
+    # dt_model: a word of the root "model" (or "compatible") of the device tree the phone's own boot loader hands over.
+    # In such a group every board but one names its word, the words differ, and the one without is taken when none
+    # matches -- so a board that was alone before keeps being chosen exactly as it was (arch/arm64/boot/loader.c).
     seen = {}
     for name, data in boards.items():
         base = data.get('loader', {}).get('fb_base')
-        if base is not None and seen.setdefault(base, name) != name:
-            problems.add(f'{shown(DEVICES / name / "board.dts")} [loader]', f'fb_base {base:#x} is also that of {seen[base]}')
+        if base is not None:
+            seen.setdefault(base, []).append(name)
+    for base, names in seen.items():
+        if len(names) < 2:
+            continue
+        words = {name: boards[name]['loader'].get('dt_model') for name in names}
+        bare = [name for name, word in words.items() if not word]
+        named = [word.lower() for word in words.values() if word]
+        if len(bare) > 1:
+            for name in bare[1:]:
+                problems.add(f'{shown(DEVICES / name / "board.dts")} [loader]',
+                             f'fb_base {base:#x} is also that of {bare[0]}: one of the two needs dt_model')
+        if len(set(named)) != len(named):
+            problems.add('devices', f'boards with fb_base {base:#x} (' + ', '.join(sorted(names)) +
+                         ') name the same dt_model: the loader could not tell them apart')
     if own and problems:
         raise SystemExit('\n'.join(problems))
     return socs, boards
@@ -1287,6 +1306,8 @@ def platforms_text(socs, boards):
                    *( [f'.mpidr = (const uint64_t[]){{ {", ".join(f"{m:#x}" for m in platform["mpidr"])} }}']
                       if platform.get('mpidr') else []),
                    f'.fb_base = {loader.get("fb_base", 0):#010x}']
+        if loader.get('dt_model'):
+            fields.append(f'.dt_model = {c_string(loader["dt_model"])}')
         own = board.get('storage')
         if own:
             fields.append(f'.own = {{ .type = {c_guid(own["type_guid"])}, .unique = {c_guid(own["unique_guid"])},\n'

@@ -21,6 +21,9 @@ struct platform {
 	uint32_t timeout_scale;          /* a kernel on several cores gets this much longer to wait for a lock, 0: as it is */
 	uint32_t small_cores;            /* a bit for each of the slower cores, by number: "small-core" in the device tree */
 	uint64_t fb_base;                /* the framebuffer the firmware reports (GOP): it tells this device apart */
+	const char *dt_model;            /* loader { dt-model }: where two boards report the same framebuffer (the Xiaomi 17
+	                                    Pro and Pro Max), a word of the root "model" / "compatible" of the device tree the
+	                                    phone's boot loader hands over; NULL: the framebuffer alone (loader.c) */
 	/*
 	 * The one partition of the phone's storage a write may reach, named "darwin": the port's own. Its
 	 * GPT entry as it was when the port was set up (the board file's storage { }); last_lba 0: the
@@ -35,7 +38,8 @@ struct platform {
 
 /*
  * The boards the loader knows: platform_NAME for each, and platforms[], the ones told apart by the
- * framebuffer base their UEFI reports (a display that matches none is QEMU's ramfb: platform_qemu_virt).
+ * framebuffer base their UEFI reports (a display that matches none is QEMU's ramfb: platform_qemu_virt),
+ * and, among boards that share one, by dt_model.
  * Generated from the repository's arch/arm64/boot/dts/NAME/board.dts (loader { }) and soc.dtsi (platform { }) by
  * tools/boards.py gen; a port to another device adds its files there (Documentation/porting.md), not code here.
  * The board's name goes to the kernel as /chosen/darwin-board, where the kernel finds its own row

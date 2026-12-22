@@ -13,6 +13,8 @@
 #   LANGUAGES         iOS's languages (default "en zh": English and Chinese, with the Chinese keyboards); codes such as
 #                     "en zh ja ko", or "all" for every language (about 3 GB more)
 #   STEP=NAME         run from that step on (steps below); ONLY=NAME: that step alone
+#   DEVICE=NAME       popsicle (the default: the Xiaomi 17 Pro Max) or pandora (the Xiaomi 17 Pro: EXPERIMENTAL, never run
+#                     on a pandora yet; arch/arm64/boot/dts/pandora/README.md). PHONE_PULL must be of that phone.
 #
 # What comes out, in $WORK/out:
 #   system27.apfs     the iOS system image  -> tools/ios-hyper/phone/install-system.sh (first install, into a DSU)
@@ -32,6 +34,9 @@ B=$WORK/boot
 OUT=$WORK/out
 STEPS="check fetch-uefi phone identity unpack wifi kernel dyld ffmpeg libraries external small jb system uefi loader boot"
 die() { echo "ios-hyper-build: $*" >&2; exit 1; }
+DEVICE=${DEVICE:-popsicle}
+case $DEVICE in popsicle|pandora) ;; *) die "DEVICE=$DEVICE: popsicle (Xiaomi 17 Pro Max) or pandora (Xiaomi 17 Pro)";; esac
+export DEVICE
 say() { echo; echo "=== ios-hyper-build: $*"; }
 mkdir -p "$WORK" "$B" "$OUT"
 LOG=$WORK/build.log
@@ -67,6 +72,11 @@ step_check() {
 	[ -n "${IPSW:-}" ] && [ -f "$IPSW" ] || [ -f "$IOS/BuildManifest.plist" ] || die "IPSW=FILE: Apple's iOS 27.0 (24A437) iPhone12,1 IPSW"
 	[ -n "${PHONE_PULL:-}" ] && [ -d "$PHONE_PULL/partitions" ] || [ -f "$PHONE/.done" ] ||
 		die "PHONE_PULL=DIR: tools/ios-hyper/phone/pull-phone.sh DIR, with your phone in HyperOS"
+	# (2026-12-22) the pulled phone is the one built for: pull-phone.sh writes device.txt (an older pull has none: popsicle)
+	local pulled=popsicle
+	[ -n "${PHONE_PULL:-}" ] && [ -f "$PHONE_PULL/device.txt" ] && pulled=$(tr -d '\r\n' < "$PHONE_PULL/device.txt")
+	[ "$pulled" = "$DEVICE" ] || die "PHONE_PULL is a $pulled's files and DEVICE=$DEVICE: build for the phone that was pulled"
+	[ "$DEVICE" = popsicle ] || echo "DEVICE=$DEVICE: EXPERIMENTAL, never run on that phone (arch/arm64/boot/dts/$DEVICE/README.md)"
 	echo "tools, theos, inputs: fine"
 }
 
@@ -80,9 +90,9 @@ step_phone() {
 }
 
 step_identity() {
-	SEED=$(python3 "$REPO/tools/identity.py" popsicle | sed -n 's/^identity=//p' | head -1)
+	SEED=$(python3 "$REPO/tools/identity.py" "$DEVICE" | sed -n 's/^identity=//p' | head -1)
 	[ -n "$SEED" ] || die "tools/identity.py gave no seed"
-	echo "this phone's identity seed is kept in ~/.config/hakios/identity/popsicle (your phone's own: never share it)"
+	echo "this phone's identity seed is kept in ~/.config/hakios/identity/$DEVICE (your phone's own: never share it)"
 }
 
 step_unpack() {
@@ -106,8 +116,8 @@ step_ffmpeg() { bash "$REPO/external/ffmpeg/build.sh"; }
 step_kernel() {
 	# this phone's audio graphs (out of its calibration database) and firmware: into the tree, never published
 	cp "$PHONE"/audio/sm8850_adsp_*.h "$REPO/drivers/board/"
-	rm -rf "$REPO/firmware/popsicle/fw"; mkdir -p "$REPO/firmware/popsicle"
-	cp -r "$PHONE/fw" "$REPO/firmware/popsicle/fw"
+	rm -rf "$REPO/firmware/$DEVICE/fw"; mkdir -p "$REPO/firmware/$DEVICE"
+	cp -r "$PHONE/fw" "$REPO/firmware/$DEVICE/fw"
 	[ -f "$EXT/ath12k/out/ath12k.o" ] || die "no Wi-Fi runtime ($EXT/ath12k/out/ath12k.o): STEP=wifi"
 	DARWIN_SDK=$THEOS/sdks/iPhoneOS16.5.sdk PEACH_OBJECT=$EXT/ath12k/out/ath12k.o PATH=$HOME/.cargo/bin:$PATH \
 		bash "$REPO/kernel/build.sh"
@@ -141,7 +151,7 @@ step_external() {
 }
 
 step_small() {
-	BOARD=popsicle SHARE=1 SENSORS_PACK=$PHONE/sensors.pack VOICE_CAL=$PHONE/audio/voice-cal.bin \
+	BOARD=$DEVICE SHARE=1 SENSORS_PACK=$PHONE/sensors.pack VOICE_CAL=$PHONE/audio/voice-cal.bin \
 		bash "$REPO/darwin/userland/root26-darwin.sh"
 	cp "$IOS/root26-darwin.apfs" "$B/root.apfs"
 	cp "$IOS/flashboot.apfs" "$B/flashboot.apfs"
@@ -153,14 +163,18 @@ step_jb() {
 }
 
 step_system() {
-	LAUNCHDAEMONS=$IOS/jobs26 METAL=1 MODEM_FW=$PHONE/fw-system BOARD=popsicle FACEID_V165=$EXT/faceid/Vision.framework \
+	LAUNCHDAEMONS=$IOS/jobs26 METAL=1 MODEM_FW=$PHONE/fw-system BOARD=$DEVICE FACEID_V165=$EXT/faceid/Vision.framework \
 		SYSTEM_EXTRA=$OBJ/system-extra python3 "$REPO/darwin/tools/mkimage26.py" --prune --metal "$OUT/system27.apfs"
 }
 
-step_uefi() { bash "$REPO/uefi/build.sh" "$PHONE" "$B/SILICIUM_UEFI.fd"; }
+step_uefi() { DEVICE=$DEVICE bash "$REPO/uefi/build.sh" "$PHONE" "$B/SILICIUM_UEFI.fd"; }
 
 step_loader() {
-	(cd "$REPO/arch/arm64/boot" && LOADER_CFLAGS=-DPAYLOAD_BASE=0xE0600000ULL LOADER_BASE=0xE8000000 bash ./build.sh)
+	# (2026-12-22) pandora: the loader built for it takes the pandora board whatever the phone's device tree says (the two
+	# phones report one framebuffer; loader.c). popsicle's loader is built as before.
+	local cflags=-DPAYLOAD_BASE=0xE0600000ULL
+	[ "$DEVICE" = popsicle ] || cflags="$cflags -DLOADER_BOARD=$DEVICE"
+	(cd "$REPO/arch/arm64/boot" && LOADER_CFLAGS="$cflags" LOADER_BASE=0xE8000000 bash ./build.sh)
 	python3 "$REPO/arch/arm64/boot/mkpayload.py" -o "$B/payload.bin" loader.efi="$REPO/arch/arm64/boot/loader.efi" \
 		--menu 0f100000:101:0 --autoboot boot_b,boot_a --usb
 }
@@ -176,6 +190,9 @@ step_boot() {
 	*) die "CORES=${CORES}: 7 or 8" ;;
 	esac
 	local line="loader_return_after=0 sb_delay=8 $cores torch=3 cam=5 island=2868 buttons=1 identity=$SEED"
+	# (2026-12-22) pandora: an iPhone 18 Pro's screen (1206 x 2622, the 6.3" one: the panel is 1220 x 2656); no flashlight
+	# or cameras (its board lists neither)
+	[ "$DEVICE" = pandora ] && line="loader_return_after=0 sb_delay=8 $cores island=2622 buttons=1 identity=$SEED"
 	line="$line ufs=2 ufs_write=1$storage untethered=1 spk_gain=20 ${BOOT_ARGS_EXTRA:-}"
 	[ ${#line} -le 500 ] || die "the boot line is ${#line} characters: the loader refuses more than ~525"
 	python3 "$REPO/tools/ios-hyper/mkbase.py" --mu "$MU" --fd "$B/SILICIUM_UEFI.fd" --dtb "$PHONE/uefi/popsicle.dtb" \

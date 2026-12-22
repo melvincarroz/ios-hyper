@@ -102,8 +102,18 @@ menu_screen_choice(int os, int act)
  * Only when the main screen's picture ends exactly where the rear's begins (the layout rear.c was written from); the
  * picture is kept, and put back for the menu.
  */
-#define REAR_PICTURE            0xfd3f0400ULL
-#define REAR_PICTURE_BYTES      (2384ULL * 976)
+#define REAR_PICTURE_POPSICLE   0xfd3f0400ULL
+#define REAR_BYTES_POPSICLE     (2384ULL * 976)
+/*
+ * (pandora, 2026-12-22) The Xiaomi 17 Pro's rear screen, as data-a-live (github.com/yechenan/data-a-live, PLAN.md, the
+ * display's registers read on that phone) found the bootloader's pipe: VIG2, 572 x 904, at 0xfd45c600 -- right after
+ * its 1220 x 2656 main picture (stride 4880). The stride, 2288, is 572 x 4 and not read on the phone yet: what is
+ * blacked is at most the picture, never past it.
+ */
+#define REAR_PICTURE_PANDORA    0xfd45c600ULL
+#define REAR_BYTES_PANDORA      (2288ULL * 904)
+#define REAR_PICTURE            (str_eq(PLAT->name, "pandora") ? REAR_PICTURE_PANDORA : REAR_PICTURE_POPSICLE)
+#define REAR_PICTURE_BYTES      (str_eq(PLAT->name, "pandora") ? REAR_BYTES_PANDORA : REAR_BYTES_POPSICLE)
 
 static uint32_t *rear_kept;
 

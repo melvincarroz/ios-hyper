@@ -28,6 +28,8 @@ darwin/userland/obj27/
 !/arch/arm64/boot/dts/qemu-virt/
 # (ios-hyper) this port's phone: its device package is published (written for this port; no data of the phone's own)
 !/arch/arm64/boot/dts/popsicle/
+# (ios-hyper) the Xiaomi 17 Pro, its sister phone: values from public sources, untested on a phone yet
+!/arch/arm64/boot/dts/pandora/
 /devices/
 qemu-kernel.log
 

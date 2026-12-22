@@ -512,6 +512,97 @@ boot_reason_probe(void)
 }
 
 /*
+ * (pandora, 2026-12-22) Does the device tree the phone's own boot loader handed over (the configuration table above) name
+ * WORD, in any case, in its root's "model" or "compatible"? 1 yes, 0 no, -1 no such tree. For the boards that report the
+ * same framebuffer (loader.c, platform.h dt_model): the Xiaomi 17 Pro (pandora) and 17 Pro Max (popsicle) both have it at
+ * 0xfc800000. Reads only; the root's own properties come before its first child node, and the walk stops there.
+ */
+static int
+fw_tree_root_says(const char *word)
+{
+	static const efi_guid dtb = { 0xb1b621d5, 0xf19c, 0x41a5, { 0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0 } };
+	const uint8_t *f = NULL;
+	uint32_t total, off_struct, off_strings, size_struct, size_strings;
+	uint64_t wn = str_len(word);
+	int depth = 0;
+
+	for (uint64_t i = 0; ST->tables != NULL && i < ST->nr_tables && i < 32; i++) {
+		if (memcmp(&ST->tables[i].guid, &dtb, sizeof(dtb)) == 0) {
+			f = (const uint8_t *)ST->tables[i].table;
+		}
+	}
+	if (f == NULL || fdt_be32(f) != 0xd00dfeed || wn == 0) {
+		return -1;
+	}
+	total = fdt_be32(f + 4);
+	off_struct = fdt_be32(f + 8);
+	off_strings = fdt_be32(f + 12);
+	size_strings = fdt_be32(f + 32);
+	size_struct = fdt_be32(f + 36);
+	if (total > (64u << 20) || off_struct >= total || size_struct > total - off_struct || off_strings >= total ||
+	    size_strings > total - off_strings) {
+		return -1;
+	}
+	for (uint32_t at = off_struct; at + 4 <= off_struct + size_struct;) {
+		uint32_t token = fdt_be32(f + at);
+
+		at += 4;
+		if (token == 1) {                       /* FDT_BEGIN_NODE: the root first; its first child ends the look */
+			const char *name = (const char *)f + at;
+			uint32_t n = 0;
+
+			if (++depth > 1) {
+				break;
+			}
+			while (at + n < off_struct + size_struct && name[n] != 0) {
+				n++;
+			}
+			at += (n + 4) & ~3u;
+		} else if (token == 3) {                /* FDT_PROP: length, name's offset, the value padded to 4 */
+			uint32_t len, nameoff;
+			const char *pname, *v;
+
+			if (at + 8 > off_struct + size_struct) {
+				break;
+			}
+			len = fdt_be32(f + at);
+			nameoff = fdt_be32(f + at + 4);
+			at += 8;
+			if (len > off_struct + size_struct - at || nameoff >= size_strings) {
+				break;
+			}
+			v = (const char *)f + at;
+			at += (len + 3) & ~3u;
+			pname = (const char *)f + off_strings + nameoff;
+			if (depth != 1 || (!str_eq(pname, "model") && !str_eq(pname, "compatible"))) {
+				continue;
+			}
+			for (uint32_t s = 0; s + wn <= len; s++) {
+				uint64_t k = 0;
+
+				while (k < wn) {
+					char a = v[s + k], b = word[k];
+
+					a = (a >= 'A' && a <= 'Z') ? (char)(a + 32) : a;
+					b = (b >= 'A' && b <= 'Z') ? (char)(b + 32) : b;
+					if (a != b) {
+						break;
+					}
+					k++;
+				}
+				if (k == wn) {
+					return 1;
+				}
+			}
+		} else if (token == 4) {                /* FDT_NOP */
+		} else {                                /* FDT_END_NODE (the root's end), FDT_END, or not a tree any more */
+			break;
+		}
+	}
+	return 0;
+}
+
+/*
  * (2026-12-14) Is the USB cable in? Read from the charger in the PMIH010X (SPMI bus 1, slave 7), whose USB input block
  * (0x2900: type 0x02 charger, subtype 0xc1) has the input's real-time status at 0x10: 0x11 with the cable in, 0x04 the
  * moment it comes out (read on the owner's phone under HyperOS, cable out and in again). Bit 4 is the plug-in. Through

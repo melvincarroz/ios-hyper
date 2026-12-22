@@ -745,6 +745,25 @@ class Check(Sandbox):
             else:
                 self.assertNotIn('emu1', self.problems())
 
+    def test_boards_that_share_a_framebuffer_are_told_apart_by_dt_model(self):
+        # (2026-12-22: the Xiaomi 17 Pro and 17 Pro Max both report 0xfc800000) the one that was there keeps no word
+        def sister(name, loader):
+            (self.dir / 'devices' / name).mkdir()
+            shutil.copy(self.dir / 'devices/phone/soc.dtsi', self.dir / 'devices' / name)
+            (self.dir / 'devices' / name / 'board.dts').write_text(
+                f'/ {{\n\tname = "{name}";\n\tdescription = "x";\n\tsoc = "sm0001";\n\tfeatures = <>;\n'
+                f'\tbacklight {{ type = "soft"; }};\n\tloader {{ {loader} }};\n}};\n')
+
+        sister('sister', 'fb-base = <0xe1000000>; dt-model = "Sister";')
+        self.assertNotIn('is also that of', self.problems())
+        socs, found = boards.load()
+        text = boards.platforms_text(socs, found)
+        self.assertIn('.dt_model = "Sister"', text)
+        phone = text.split('platform_phone = {', 1)[1].split('};', 1)[0]
+        self.assertNotIn('dt_model', phone, 'the board without a word: its entry as before')
+        sister('brother', 'fb-base = <0xe1000000>; dt-model = "sister";')
+        self.assertIn('name the same dt-model', self.problems())
+
     def test_a_soft_board_needs_nothing_of_its_soc(self):
         (self.dir / 'devices/phone/soc.dtsi').write_text('/ {\n\tname = "sm0001";\n\tdescription = "bare";\n};\n')
         (self.dir / 'devices/phone/board.dts').write_text(

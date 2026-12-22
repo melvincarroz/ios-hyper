@@ -89,9 +89,39 @@ efi_main(efi_handle image, efi_system_table *st)
 		SCREEN.width = GOP->mode->info->width;
 		SCREEN.height = GOP->mode->info->height;
 		SCREEN.stride = GOP->mode->info->pixels_per_scanline * 4;
-		for (unsigned i = 0; i < sizeof(platforms) / sizeof(platforms[0]); i++)
-			if (platforms[i]->fb_base == SCREEN.base)
-				PLAT = platforms[i];
+		/*
+		 * (pandora, 2026-12-22) The board whose firmware reports this framebuffer. Where two share it -- the Xiaomi 17 Pro
+		 * (pandora) and 17 Pro Max (popsicle): one SoC, one memory map -- the one whose dt_model the phone's own device
+		 * tree names (autoboot.c fw_tree_root_says), else the one that names none: a board that was alone with its
+		 * framebuffer is chosen as before. A loader built with -DLOADER_BOARD=NAME (ios-hyper-build.sh DEVICE=NAME, the
+		 * build made from that phone's files) takes NAME when NAME has this framebuffer.
+		 */
+		{
+			const struct platform *bare = NULL, *named = NULL, *built = NULL;
+
+			for (unsigned i = 0; i < sizeof(platforms) / sizeof(platforms[0]); i++) {
+				if (platforms[i]->fb_base != SCREEN.base) {
+					continue;
+				}
+#ifdef LOADER_BOARD
+#define LOADER_BOARD_TEXT_(x) #x
+#define LOADER_BOARD_TEXT(x) LOADER_BOARD_TEXT_(x)
+				if (str_eq(platforms[i]->name, LOADER_BOARD_TEXT(LOADER_BOARD))) {
+					built = platforms[i];
+				}
+#endif
+				if (platforms[i]->dt_model == NULL) {
+					bare = platforms[i];
+				} else if (named == NULL && fw_tree_root_says(platforms[i]->dt_model) == 1) {
+					named = platforms[i];
+				}
+			}
+			PLAT = built != NULL ? built : named != NULL ? named : bare != NULL ? bare : PLAT;
+			if (named != NULL || built != NULL) {
+				print("platform: %s (%s)\n", PLAT->name, built != NULL ? "as built for it" :
+				    "named by the phone's device tree");
+			}
+		}
 		/* Only QEMU maps fw_cfg at 0x09020000. A real phone with an
 		 * unrecognized GOP base still has a usable firmware framebuffer;
 		 * don't probe QEMU MMIO just because no board profile matched. */

@@ -2184,7 +2184,7 @@ diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
 diff --git a/pexpert/arm/pe_bootargs.c b/pexpert/arm/pe_bootargs.c
 --- a/pexpert/arm/pe_bootargs.c
 +++ b/pexpert/arm/pe_bootargs.c
-@@ -3,10 +3,116 @@
+@@ -3,10 +3,121 @@
   */
  #include <pexpert/pexpert.h>
  #include <pexpert/boot.h>
@@ -2216,6 +2216,11 @@ diff --git a/pexpert/arm/pe_bootargs.c b/pexpert/arm/pe_bootargs.c
 +	  "gpu8_speed=14 adsp=1 spk=1 adsp_mic_ios=1 haptic=5 sensors=0 touchscreen=1 battery=0 launchd_unsecure_cache=1 "
 +	  "var_flash=ufs cell=1 scmi_perf=2 bt=2 m2v_tele=0 m2v_block=16 m2v_pools=96 root_apfs=ufs_darwin frpc=1 ssc=3 "
 +	  "nw=1 nw_pk=1" },
++	/* (2026-12-22) the Xiaomi 17 Pro: what its board lists (touch, keys, GPU, SCMI), nothing of popsicle's other parts */
++	{ "pandora",
++	  "gpu=1 metal=1 metal_m2v=1 fb_double=1 fbscale=2 backlight=2 backlight_dma=1 vbat=1 wifi=0 park_small=0 "
++	  "gpu8_speed=14 sensors=0 touchscreen=1 battery=0 launchd_unsecure_cache=1 var_flash=ufs scmi_perf=2 m2v_tele=0 "
++	  "m2v_block=16 m2v_pools=96 root_apfs=ufs_darwin" },
 +};
 +
 +static char hakios_bootargs[HAKIOS_BOOTARGS_MAX];

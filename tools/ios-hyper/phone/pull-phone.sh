@@ -14,8 +14,13 @@ command -v adb > /dev/null || { echo "pull-phone.sh: no adb (Android platform-to
 # (tr -d '\r': Windows' adb.exe, used from WSL, ends its lines with CR LF)
 state=$(adb get-state 2>/dev/null | tr -d '\r' || true)
 [ "$state" = device ] || { echo "pull-phone.sh: no phone in HyperOS on adb (USB debugging on, this computer allowed?)" >&2; exit 1; }
-[ "$(adb shell getprop ro.product.device | tr -d '\r')" = popsicle ] ||
-	{ echo "pull-phone.sh: this is not a Xiaomi 17 Pro Max (popsicle): $(adb shell getprop ro.product.device)" >&2; exit 1; }
+# (2026-12-22) the Xiaomi 17 Pro (pandora) too: its build is ios-hyper-build.sh with DEVICE=pandora, untested on a phone yet
+device=$(adb shell getprop ro.product.device | tr -d '\r')
+case $device in
+popsicle) ;;
+pandora) echo "pull-phone.sh: a Xiaomi 17 Pro (pandora): build with DEVICE=pandora; nothing of it has run on a pandora yet" ;;
+*) echo "pull-phone.sh: this is not a Xiaomi 17 Pro Max (popsicle) or 17 Pro (pandora): $device" >&2; exit 1 ;;
+esac
 su_() { adb exec-out su -c "$1"; }
 [ "$(su_ 'id -u' | tr -d '\r')" = 0 ] || { echo "pull-phone.sh: no root for the shell (grant \"Shell\" in KernelSU/Magisk)" >&2; exit 1; }
 mkdir -p "$OUT/partitions" "$OUT/sys/firmware"
@@ -41,5 +46,6 @@ for part in uefi$slot boot$slot modemst1 modemst2 fsg fsc; do
 done
 su_ 'cat /sys/firmware/fdt' > "$OUT/sys/firmware/fdt"
 echo "  HyperOS $(adb shell getprop ro.build.version.incremental | tr -d '\r')" > "$OUT/SOURCE.txt"
+echo "$device" > "$OUT/device.txt"     # (ios-hyper-build.sh holds DEVICE to it)
 chmod -R u+w "$OUT"
 echo "pull-phone.sh: $OUT ($(du -sh "$OUT" | cut -f1)). Next: python3 tools/ios-hyper/phone/arrange-phone-files.py $OUT ARRANGED"

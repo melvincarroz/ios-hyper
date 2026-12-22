@@ -74,6 +74,25 @@ cp "$PHONE/uefi/popsicle.dtb" "$MU/Platforms/Xiaomi/popsiclePkg/FdtBlob/popsicle
 #   UEFI_DIAG=log  the UEFI's debug log drawn ON the screen (Silicium's FrameBufferSerialPortLib), 30 ms a line: its last
 #                  lines show where it stops
 DSC=$MU/Platforms/Xiaomi/popsiclePkg/popsicle.dsc
+# --- (2026-12-22) DEVICE=pandora, the Xiaomi 17 Pro (EXPERIMENTAL, never run on one): the same package -- one SoC, one memory
+# map (UEFI's Display_Reserved = its splash_region 0xfc800000, 0x2b00000; ABL starts the image at 0xc7800000, as on
+# popsicle: github.com/yechenan/data-a-live device/DT_FINDINGS.md, PLAN.md) -- with its screen's size, 1220 x 2656 (the
+# splash's 4880 bytes a row), and its names. The drivers and the device tree are that phone's own (PHONE). TO CONFIRM on a
+# pandora: the "XNU Payload" region 0xe0600000 (64 MB) is free RAM there too (/proc/iomem, reserved-memory).
+case "${DEVICE:-popsicle}" in
+popsicle) ;;
+pandora)
+	sed -i -e 's/PcdFrameBufferWidth|1200$/PcdFrameBufferWidth|1220/' \
+		-e 's/PcdFrameBufferHeight|2608$/PcdFrameBufferHeight|2656/' \
+		-e 's/PcdSmbiosSystemModel|"17 Pro Max"/PcdSmbiosSystemModel|"17 Pro"/' \
+		-e 's/PcdSmbiosSystemRetailModel|"popsicle"/PcdSmbiosSystemRetailModel|"pandora"/' \
+		-e 's/PcdSmbiosSystemRetailSku|"2509FPN0BC"/PcdSmbiosSystemRetailSku|"pandora"/' \
+		-e 's/PcdSmbiosSystemBoardModel|"popsicle"/PcdSmbiosSystemBoardModel|"pandora"/' "$DSC"
+	grep -q 'PcdFrameBufferWidth|1220$' "$DSC" && grep -q 'PcdFrameBufferHeight|2656$' "$DSC" &&
+		grep -q 'PcdSmbiosSystemBoardModel|"pandora"' "$DSC" || die "DEVICE=pandora: could not set the screen's size in $DSC"
+	echo "  DEVICE=pandora: the Xiaomi 17 Pro's screen (1220 x 2656) and names (EXPERIMENTAL)";;
+*) die "DEVICE=$DEVICE: popsicle or pandora";;
+esac
 case "${UEFI_DIAG:-}" in
 "") ;;
 sec)
