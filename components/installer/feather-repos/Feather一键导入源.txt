@@ -1,0 +1,11 @@
+https://repo.apptesters.org
+https://apps.nabzclan.vip/repos/altstore.php
+https://ipa.cypwn.xyz/cypwn.json
+https://wuxu1.github.io/wuxu-complete-plus.json
+https://wuxu1.github.io/wuxu-complete.json
+https://community-apps.sidestore.io/sidecommunity.json
+https://driftywinds.github.io/AltStore/apps.json
+https://randomblock1.com/altstore/apps.json
+https://apps.altstore.io
+https://provenance-emu.com/apps.json
+https://raw.githubusercontent.com/Balackburn/YTLitePlusAltstore/main/apps.json
