@@ -23,6 +23,7 @@
 #include <sys/kauth.h>
 #include <sys/proc.h>
 #include <sys/board/input.h>
+#include <sys/board/redwood_edgeback.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <pexpert/pexpert.h>
@@ -129,7 +130,7 @@ count_fingers(uint32_t type, uint32_t finger)
 }
 
 static void
-touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
+touch_enqueue_raw(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, uint64_t time_mach, bool from_driver)
 {
 	struct hakios_touch *t;
 
@@ -138,7 +139,7 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 		touch_head++;                   /* nobody reads: drop the oldest */
 	}
 	t = &touch_queue[touch_tail++ % TOUCH_QUEUE];
-	t->time = mach_absolute_time();
+	t->time = time_mach;
 	if (latency_lines()) {
 		uint64_t ns;
 
@@ -154,6 +155,24 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 	}
 	lck_mtx_unlock(&touch_lock);
 	wakeup(&touch_queue);
+}
+
+void
+hakios_touch_inject_stamped(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, uint64_t time_mach)
+{
+	touch_enqueue_raw(type, finger, x, y, time_mach, true);
+}
+
+static void
+touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
+{
+	uint64_t stamp = mach_absolute_time();
+
+	if (type >= HAKIOS_TOUCH_DOWN && type <= HAKIOS_TOUCH_UP &&
+	    redwood_edgeback_filter(type, finger, x, y, stamp, from_driver)) {
+		return;
+	}
+	touch_enqueue_raw(type, finger, x, y, stamp, from_driver);
 }
 
 /* when a finger last touched the screen, in absolute time */
@@ -380,6 +399,7 @@ hakios_input_init(void)
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-touch") == NULL) {
 		printf("hakios-touch: cannot create the device\n");
 	}
+	redwood_edgeback_init();
 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
 }
 

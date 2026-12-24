@@ -1,0 +1,66 @@
+============================================================
+iOS Feather 软件源 & 全库砸壳应用商店清单（已全部严格实测）
+============================================================
+
+【一、Feather 一键批量导入方法】
+1. 打开同目录的《Feather一键导入源.txt》，全选并复制所有链接（全部 11 条均已通过 Feather 严格 JSON 字段校验，不会报格式错误）；
+2. 打开 Feather -> 底部「源 / Sources」-> 右上角「+」-> 选择导入即可添加全部 11 个源（共 11,578 款应用）。
+
+------------------------------------------------------------
+【二、实测严格兼容 Feather 的 JSON 软件源（11 个）】
+------------------------------------------------------------
+[超大综合库 - 优先添加]
+1. AppTesters IPA Repo（10,962 款，目前体量最大的全球综合 IPA 源）
+   https://repo.apptesters.org
+
+2. Sidelix / NabzClan（280 款，热门应用与游戏）
+   https://apps.nabzclan.vip/repos/altstore.php
+
+3. CyPwn IPA Library（210 款，经典增强版与工具合集）
+   https://ipa.cypwn.xyz/cypwn.json
+
+[精品工具 / 模拟器 / 增强应用]
+4. WuXu's Library++（37 款，常用增强版应用）
+   https://wuxu1.github.io/wuxu-complete-plus.json
+
+5. WuXu's Library（37 款，纯净工具合集）
+   https://wuxu1.github.io/wuxu-complete.json
+
+6. SideStore Community（23 款，社区精选开源工具）
+   https://community-apps.sidestore.io/sidecommunity.json
+
+7. DriftyWinds（10 款，实用工具）
+   https://driftywinds.github.io/AltStore/apps.json
+
+8. RandomSource（8 款）
+   https://randomblock1.com/altstore/apps.json
+
+9. AltStore 官方源（6 款，含 Delta 模拟器等）
+   https://apps.altstore.io
+
+10. Provenance 模拟器源（4 款）
+    https://provenance-emu.com/apps.json
+
+11. YTLitePlus（去广告增强版 YouTube）
+    https://raw.githubusercontent.com/Balackburn/YTLitePlusAltstore/main/apps.json
+
+------------------------------------------------------------
+【三、国内主流原版 App 全库砸壳商店（免费直下，无需解锁码）】
+------------------------------------------------------------
+想安装国内原版主流软件（微信、抖音、淘宝、支付宝、B站、汽水音乐、
+小米互联等），直接用 iOS 的 Safari 打开以下网站搜索下载已砸壳 `.ipa`，
+下载完成后点「共享 -> Feather」或用桌面安装器直接安装即可：
+
+1. ARMConverter 国区砸壳商店（推荐，国区全库原版免费 App）：
+   https://armconverter.com/decryptedappstore/cn
+
+2. ARMConverter 美区砸壳商店（海外/美区原版 App）：
+   https://armconverter.com/decryptedappstore/us
+
+3. IPAOMTK（免登录直下热门 IPA）：
+   https://ipaomtk.com
+
+4. AppDB（老牌第三方 iOS 应用商店网站）：
+   https://appdb.to
+
+（注：猫腻源/玩机派等为国内轻松签专用解锁码非标格式，不兼容 Feather，已移除。）
