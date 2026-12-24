@@ -6347,7 +6347,8 @@ mic_ios_stop(void)
  */
 #include "sm8850_adsp_voice.h"
 
-#define VOICE_VSID              0x11c05000u
+#define VOICE_VSID_SIM1         0x11c05000u
+#define VOICE_VSID_SIM2         0x11dc5000u
 #define VCPM_IID                4u
 #define VOICE_LIST(list, parts) do {                                                                    \
 	unsigned n_ = 0;                                                                                \
@@ -6364,6 +6365,8 @@ mic_ios_stop(void)
 } while (0)
 
 static volatile bool voice_runs, voice_stopping;
+static volatile uint32_t voice_wanted_vsid = VOICE_VSID_SIM1;
+static uint32_t voice_active_vsid = VOICE_VSID_SIM1;
 
 /* one SET_CFG straight to a module's port, in band (as HyperOS's AGM sends these): {iid, pid, size, 0} + data */
 static bool
@@ -6421,7 +6424,7 @@ voice_cfg(uint32_t src_port, const uint32_t *w, uint32_t total, const char *what
 static void
 voice_session(uint32_t src_port, uint32_t state)
 {
-	const uint32_t p[] = { VCPM_IID, 0x0800116bu, 0x28, 0, VOICE_VSID, 4, 0x08001166u, state, 0x080011b6u, 0,
+	const uint32_t p[] = { VCPM_IID, 0x0800116bu, 0x28, 0, voice_active_vsid, 4, 0x08001166u, state, 0x080011b6u, 0,
 		0x08001167u, 0, 0x0800116du, 1 };
 
 	voice_set(src_port, VCPM_IID, p, sizeof(p), state ? "VCPM session (0x8001166 = 4)" : "VCPM session (0x8001166 = 0)");
@@ -6686,9 +6689,11 @@ voice_graphs(uint32_t src_port)
 	PE_parse_boot_argn("adsp_mic_seq", &seq, sizeof(seq));
 	VOICE_LIST(rx_list, adsp_vrx_graph_parts);
 	VOICE_LIST(tx_list, adsp_vtx_graph_parts);
+	voice_active_vsid = voice_wanted_vsid;
 	rx_size = (16 + rx_list[2] + 7) & ~7u;
 	tx_size = (16 + tx_list[2] + 7) & ~7u;
-	tell("adsp: voice: A CALL: its graphs up (RX %u subgraphs, TX %u; ports %#x / %#x)\n", rx_list[4], tx_list[4], rx, tx);
+	tell("adsp: voice: A CALL: its graphs up (VSID %#x, RX %u subgraphs, TX %u; ports %#x / %#x)\n",
+	    voice_active_vsid, rx_list[4], tx_list[4], rx, tx);
 
 	if (tlmm == 0) {
 		tlmm = ml_io_map(PLAY_TLMM_PHYS, 0x100000);
@@ -6721,17 +6726,17 @@ voice_graphs(uint32_t src_port)
 		vcal_register(tx, 1, APM_CMD_REGISTER_CFG);
 	}
 	{
-		const uint32_t p[] = { VCPM_IID, 0x080011bcu, 4, 0, VOICE_VSID, 0 };
+		const uint32_t p[] = { VCPM_IID, 0x080011bcu, 4, 0, voice_active_vsid, 0 };
 
 		voice_set(rx, VCPM_IID, p, sizeof(p), "VCPM 0x80011bc (VSID) from RX");
 	}
 	{
-		const uint32_t p[] = { VCPM_IID, 0x08001310u, 8, 0, VOICE_VSID, 3 };
+		const uint32_t p[] = { VCPM_IID, 0x08001310u, 8, 0, voice_active_vsid, 3 };
 
 		voice_set(tx, VCPM_IID, p, sizeof(p), "VCPM 0x8001310 from TX");
 	}
 	{
-		const uint32_t p[] = { VCPM_IID, 0x080011bcu, 4, 0, VOICE_VSID, 0,
+		const uint32_t p[] = { VCPM_IID, 0x080011bcu, 4, 0, voice_active_vsid, 0,
 			0x465b, 0x08001024u, 12, 0, 48000, 0x00020020, 0x00020001, 0,
 			0x41dd, 0x08001024u, 12, 0, 48000, 0x00020020, 0x00020001, 0 };
 
@@ -6788,7 +6793,7 @@ voice_graphs(uint32_t src_port)
 	}
 	tell("adsp: voice: THE CALL'S AUDIO IS UP after %llu ms: the earpiece (top amplifier %s, gain %u dB, %u/8 dB under 0), "
 	    "mics 1-3\n", (now_us() - began) / 1000, amps ? "ON" : "NOT ON", gain, volume);
-	while (voice_wanted && !rec_ios_stopping && !voice_stopping) {
+	while (voice_wanted && voice_wanted_vsid == voice_active_vsid && !rec_ios_stopping && !voice_stopping) {
 		if (voice_speaker != on_speaker) {
 			/*
 			 * (sip9) iOS's speaker button: GPIO 174 sends the top amplifier's output to the loudspeaker (HIGH) or the
@@ -6867,7 +6872,7 @@ voice_thread(__unused void *parameter, __unused wait_result_t result)
 		voice_active = false;
 		spk_start();
 		tell("adsp: voice: the call's audio is over: iOS's speakers' path back\n");
-		while (voice_wanted && !voice_stopping) {
+		while (voice_wanted && voice_wanted_vsid == voice_active_vsid && !voice_stopping) {
 			sleep_ms(50);   /* (the graphs ended by themselves: not again for this call) */
 		}
 	}
@@ -6905,17 +6910,30 @@ voice_stop(void)
 }
 
 /* (mpss.c, from every call list the modem sends) whether a call has audio now: never blocks */
-void hakios_adsp_voice(bool on);
+void hakios_adsp_voice_slot(bool on, int slot);
 void
-hakios_adsp_voice(bool on)
+hakios_adsp_voice_slot(bool on, int slot)
 {
-	if (on != voice_wanted) {
-		tell("adsp: voice: mpss: a call %s audio\n", on ? "HAS" : "no longer has");
+	uint32_t target_vsid = (slot == 2) ? VOICE_VSID_SIM2 : VOICE_VSID_SIM1;
+
+	if (on != voice_wanted || (on && target_vsid != voice_wanted_vsid)) {
+		tell("adsp: voice: mpss: a call %s audio (SIM%d, VSID %#x)\n",
+		    on ? "HAS" : "no longer has", slot == 2 ? 2 : 1, target_vsid);
+	}
+	if (on) {
+		voice_wanted_vsid = target_vsid;
 	}
 	voice_wanted = on;
 	if (!on) {
 		voice_speaker = false;          /* (sip9) every call begins on the earpiece, as iOS's own */
 	}
+}
+
+void hakios_adsp_voice(bool on);
+void
+hakios_adsp_voice(bool on)
+{
+	hakios_adsp_voice_slot(on, 1);
 }
 
 /* (2026-12-11 sip9, mpss.c "S 0/1" from libhakios-calls: iOS's speaker button) the call's sound on the loudspeaker or not */

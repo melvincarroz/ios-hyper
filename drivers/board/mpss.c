@@ -3846,9 +3846,9 @@ static struct hakios_qrtr_port qrtr_ports[32];  /* (2026-11-17: 16 -> 32: with t
 static struct {
 	uint32_t service, instance, node, port;
 	bool there;
-} qrtr_servers[64];
+} qrtr_servers[256];
 static uint32_t qrtr_peer;                      /* the modem's node; 0: it has not said */
-static uint32_t qrtr_next_port = QRTR_FIRST_PORT, qrtr_in, qrtr_out, qrtr_hellos, qrtr_lookups;
+static uint32_t qrtr_next_port = QRTR_FIRST_PORT, qrtr_in, qrtr_out, qrtr_hellos, qrtr_lookups, qrtr_full_drops;
 static uint32_t qrtr_hello_answered;    /* the opening of "IPCRTR" (its count) whose hello has been answered; 0: none */
 static thread_t link_thread_is;
 
@@ -3952,6 +3952,7 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		qrtr_announce_all(header->from_node);    /* (the name service's part: what we offer) */
 		break;
 	case QRTR_NEW_SERVER:
+		uint32_t drops = 0;
 		lck_mtx_lock(&qrtr_lock);
 		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 			if (qrtr_servers[i].there && qrtr_servers[i].node == control->words[2] && qrtr_servers[i].port == control->words[3]) {
@@ -3968,8 +3969,15 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 			qrtr_servers[found].instance = control->words[1];
 			qrtr_servers[found].node = control->words[2];
 			qrtr_servers[found].port = control->words[3];
+		} else {
+			drops = ++qrtr_full_drops;
 		}
 		lck_mtx_unlock(&qrtr_lock);
+		if (drops != 0u && (drops == 1u || (drops & 0x3fu) == 0u)) {
+			printf("mpss: qrtr: server table full (%zu slots), dropped svc=%u node=%u port=%u (drops=%u)\n",
+			    sizeof(qrtr_servers) / sizeof(qrtr_servers[0]),
+			    control->words[0], control->words[2], control->words[3], drops);
+		}
 		printf("mpss: qrtr: a service: %u (%#x), version %u, instance %u, at node %u port %u\n", control->words[0],
 		    control->words[0], control->words[1] & 0xff, control->words[1] >> 8, control->words[2], control->words[3]);
 		qrtr_tell(control->words[0], control->words[1], control->words[2], control->words[3], true);
@@ -6315,7 +6323,7 @@ SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_fw, CTLFLAG_RD | CTLFLAG_LOCKED, 
  * EID, as the modem gives them. They identify the phone and its owner: readable by root and Settings (Preferences) only --
  * not by apps -- and never written to the log.
  */
-static char cellular_imei[24], cellular_imei2[24], cellular_iccid[24], cellular_eid[40];
+static char cellular_imei[24], cellular_imei2[24], cellular_iccid[24], cellular_iccid2[24], cellular_eid[40];
 
 static int
 sysctl_cellular_ident SYSCTL_HANDLER_ARGS
@@ -6334,6 +6342,8 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_imei2, CTLTYPE_STRING | CTLFLAG_RD 
     sysctl_cellular_ident, "A", "the second IMEI, of subscription 2 (root and Settings only)");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_iccid, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, cellular_iccid, sizeof(cellular_iccid),
     sysctl_cellular_ident, "A", "the active SIM's ICCID (root and Settings only)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_iccid2, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, cellular_iccid2, sizeof(cellular_iccid2),
+    sysctl_cellular_ident, "A", "the second SIM's ICCID (root and Settings only)");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_eid, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, cellular_eid, sizeof(cellular_eid),
     sysctl_cellular_ident, "A", "the eSIM chip's EID (root and Settings only)");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_operator, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_operator, 0,
@@ -7696,7 +7706,7 @@ wds_send_start(void)
 	} else if (apn_turn != 0) {
 		int active_mcc = (cellular_dds_applied == 2) ? cellular2_mcc : cellular_mcc;
 		int active_mnc = (cellular_dds_applied == 2) ? cellular2_mnc : cellular_mnc;
-		const char *active_iccid = (cellular_dds_applied == 2) ? "" : cellular_iccid;
+		const char *active_iccid = (cellular_dds_applied == 2) ? cellular_iccid2 : cellular_iccid;
 
 		if (!apn_choose(&apn_list, active_iccid, active_mcc, active_mnc, apn_turn - 1, &choice)) {
 			apn_turn = 0;           /* all refused: from the default profile again */
@@ -7876,10 +7886,10 @@ bcd_digits(const uint8_t *b, size_t n, char *out, size_t size)
 			uint8_t d[2] = { (uint8_t)(order == 0 ? b[i] & 0xf : b[i] >> 4), (uint8_t)(order == 0 ? b[i] >> 4 : b[i] & 0xf) };
 
 			for (int j = 0; j < 2 && k + 1 < size; j++) {
-				if (d[j] > 9) {
+				if (d[j] == 0xf) {
 					goto done;
 				}
-				out[k++] = (char)('0' + d[j]);
+				out[k++] = (char)(d[j] < 10 ? '0' + d[j] : 'A' + (d[j] - 10));
 			}
 		}
 done:
@@ -7929,10 +7939,15 @@ uim_slot_status(const uint8_t *m, size_t length)
 
 				bcd_digits(v + at + 10, n, iccid, sizeof(iccid));
 				home[logical - 1] = cn_home_of_iccid(iccid);
-			}
-			if (card == 2 && state == 1 && n > 0 && cellular_iccid[0] == 0) {
-				bcd_digits(v + at + 10, n, cellular_iccid, sizeof(cellular_iccid));
-				tell("mpss: uim: the SIM's ICCID is %s (physical slot %u)\n", cellular_iccid[0] ? "known" : "NOT READABLE", slot + 1);
+				if (logical == 1 && cellular_iccid[0] == 0) {
+					snprintf(cellular_iccid, sizeof(cellular_iccid), "%s", iccid);
+					tell("mpss: uim: slot 1 ICCID is %s (physical slot %u)\n",
+					    cellular_iccid[0] ? "known" : "NOT READABLE", slot + 1);
+				} else if (logical == 2 && cellular_iccid2[0] == 0) {
+					snprintf(cellular_iccid2, sizeof(cellular_iccid2), "%s", iccid);
+					tell("mpss: uim: slot 2 ICCID is %s (physical slot %u)\n",
+					    cellular_iccid2[0] ? "known" : "NOT READABLE", slot + 1);
+				}
 			}
 			at += 10 + n;
 		}
@@ -7949,6 +7964,7 @@ uim_slot_status(const uint8_t *m, size_t length)
 		slots_told = slots;
 		if (sim2_empty != (alone >= 2)) {
 			sim2_empty = !sim2_empty;
+			if (sim2_empty) cellular_iccid2[0] = 0;
 			tell("mpss: uim: %s\n", sim2_empty ? "one SIM: no second line shown" : "TWO SIMS");
 			nas_sub2_changed(NULL, &nas_sub2.state);
 		}
@@ -8235,7 +8251,8 @@ uim_ask_slots(void)
 	uint8_t question[7] = { 0, 0x47, 0, UIM_GET_SLOT_STATUS & 0xff, UIM_GET_SLOT_STATUS >> 8, 0, 0 };
 	uint64_t now = now_us();
 
-	if (cellular_iccid[0] != 0 || asked >= 6 || uim_port == NULL || uim_port_number == 0 ||
+	if ((cellular_iccid[0] != 0 && (sim2_empty || cellular_iccid2[0] != 0)) || asked >= 6 ||
+	    uim_port == NULL || uim_port_number == 0 ||
 	    (asked_at != 0 && now - asked_at < 10000000ull)) {
 		return;
 	}
@@ -8284,6 +8301,7 @@ slot_receive(__unused void *context, uint32_t node, uint32_t port, const void *d
 	if (sim_absent) {
 		apn_turn = 0;                   /* (and its own APN: the default profile first) */
 		cellular_iccid[0] = 0;          /* (the next card has its own) */
+		cellular_iccid2[0] = 0;
 	}
 	tell("mpss: uim: THE SIM IS %s\n", sim_absent ? "GONE: no bars, carrier or 5G shown" : "BACK");
 	nas_changed(NULL, &nas.state);
@@ -10992,7 +11010,7 @@ voice_test_thread(__unused void *parameter, __unused wait_result_t result)
 	thread_terminate(current_thread());
 }
 
-void hakios_adsp_voice(bool on);        /* (12-09 ims11) sm8850_dsp.c: a call's audio up / down */
+void hakios_adsp_voice_slot(bool on, int slot); /* (12-09 ims11) sm8850_dsp.c: call audio up/down with SIM VSID */
 
 /* (voice_receive) the calls of an indication 0x2e / an answer 0x2f as C lines; answers to commands as R lines */
 static void
@@ -11087,7 +11105,9 @@ voice_events(const uint8_t *m, size_t length, bool sub2)
 				audio = audio || state == 1 || state == 3 || state == 4 || state == 5 || state == 6;
 			}
 			voice_audio_active[sub2 ? 1 : 0] = audio;
-			hakios_adsp_voice(voice_audio_active[0] || voice_audio_active[1]);
+			bool any_audio = voice_audio_active[0] || voice_audio_active[1];
+			int active_slot = (voice_audio_active[1] && (!voice_audio_active[0] || sub2)) ? 2 : 1;
+			hakios_adsp_voice_slot(any_audio, active_slot);
 		}
 	}
 }
@@ -11142,25 +11162,28 @@ voice_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			break;
 		}
 	}
-	if (text[0] == 'D' && text[1] == ' ') {
+	if (text[0] == 'D' && (text[1] == ' ' || ((text[1] == '1' || text[1] == '2') && text[2] == ' '))) {
 		uint8_t t[3 + 48 + 7];
-		size_t n = strlen(text + 2), at = 0;
+		const char *num = (text[1] == ' ') ? (text + 2) : (text + 3);
+		size_t n = strlen(num), at = 0;
 		uint32_t type = 0;
+		int forced_sim = (text[1] == '1') ? 1 : (text[1] == '2') ? 2 : 0;
 
 		if (n == 0 || n > 48) {
 			return EINVAL;
 		}
 		for (size_t i = 0; i < n; i++) {
-			char c = text[2 + i];
+			char c = num[i];
 
 			if (!((c >= '0' && c <= '9') || c == '+' || c == '*' || c == '#')) {
 				return EINVAL;
 			}
 		}
 		t[at++] = 0x01; t[at++] = (uint8_t)n; t[at++] = 0;
-		memcpy(t + at, text + 2, n);
+		memcpy(t + at, num, n);
 		at += n;
-		bool use2 = (cellular_voice_sim == 2 && option("modem_dsds") && voice2_probe.port != NULL && voice2_probe.number != 0);
+		int target_sim = forced_sim != 0 ? forced_sim : cellular_voice_sim;
+		bool use2 = (target_sim == 2 && option("modem_dsds") && voice2_probe.port != NULL && voice2_probe.number != 0);
 		if (PE_parse_boot_argn("voice_dial_type", &type, sizeof(type))) {
 			t[at++] = 0x10; t[at++] = 4; t[at++] = 0;
 			t[at++] = (uint8_t)type; t[at++] = (uint8_t)(type >> 8); t[at++] = (uint8_t)(type >> 16); t[at++] = (uint8_t)(type >> 24);
@@ -11281,8 +11304,8 @@ voice_receive(void *context, __unused uint32_t node, __unused uint32_t port, con
 		v = qmi_tlv(m, length, message == 0x2e ? 0x01 : 0x10, &size);
 		if (v != NULL && size >= 1) {
 			for (unsigned i = 0, at = 1; i < v[0] && at + 7 <= size; i++, at += 7) {
-				tell("mpss: voice: CALL %u: %s (%u), type %u (0 voice, 2 VoIP/VoLTE), direction %u (1 out, 2 in), mode %u (5 LTE ...)\n",
-				    v[at], v[at + 1] < 11 ? states[v[at + 1]] : "?", v[at + 1], v[at + 2], v[at + 3], v[at + 4]);
+				tell("mpss: %s: CALL %u: %s (%u), type %u (0 voice, 2 VoIP/VoLTE), direction %u (1 out, 2 in), mode %u (5 LTE ...)\n",
+				    tag, v[at], v[at + 1] < 11 ? states[v[at + 1]] : "?", v[at + 1], v[at + 2], v[at + 3], v[at + 4]);
 			}
 		}
 		if (message == 0x2e && (v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 2) {
@@ -11292,7 +11315,7 @@ voice_receive(void *context, __unused uint32_t node, __unused uint32_t port, con
 				char number[40] = "";
 
 				memcpy(number, v + at + 3, MIN(n, sizeof(number) - 1));
-				tell("mpss: voice: call %u from/to %s\n", v[at], number);
+				tell("mpss: %s: call %u from/to %s\n", tag, v[at], number);
 				at += 3 + n;
 			}
 		}

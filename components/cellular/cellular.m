@@ -1409,7 +1409,7 @@ make_policy_state(void)
 	return state;
 }
 
-static NSString *about_carrier_name(void);       /* (at the end: the carrier bundle's name, or the modem's network) */
+static NSString *about_carrier_name_for_slot(int slot);       /* (at the end: the carrier bundle's name, or the modem's network) */
 
 /* (2026-12-15) a kern.hakios string (the IMEI, ICCID and EID: readable by Settings only), nil when empty or refused */
 static NSString *
@@ -1430,7 +1430,7 @@ kernel_string(const char *name)
  * name, the modem firmware, the slot (1). Strings only into string variables, numbers into number ones. How many were set.
  */
 static unsigned
-fill_by_names(id obj, NSString *imei, NSString *iccid, NSString *eid, NSString *fw)
+fill_by_names_slot(id obj, unsigned slot, NSString *imei, NSString *iccid, NSString *eid, NSString *fw)
 {
 	unsigned count = 0, set = 0;
 	Ivar *ivars = class_copyIvarList(object_getClass(obj), &count);
@@ -1445,10 +1445,10 @@ fill_by_names(id obj, NSString *imei, NSString *iccid, NSString *eid, NSString *
 			if ([low isEqualToString:@"imei"]) value = imei;
 			else if ([low isEqualToString:@"iccid"] || [low isEqualToString:@"effectiveiccid"]) value = iccid;
 			else if ([low isEqualToString:@"csn"] || [low isEqualToString:@"displaycsn"] || [low isEqualToString:@"eid"]) value = eid;
-			else if ([low containsString:@"carriername"]) value = about_carrier_name();
+			else if ([low containsString:@"carriername"]) value = about_carrier_name_for_slot((int)slot);
 			else if ([low containsString:@"firmware"]) value = fw;
 		} else if (strchr("qQiIlL", type[0]) != NULL && type[1] == 0 && [low hasPrefix:@"slot"]) {
-			value = @1;
+			value = @(slot);
 		}
 		if (value != nil) {
 			@try {
@@ -1475,28 +1475,29 @@ make_equipment_response(void)
 	Class infoC = objc_getClass("CTMobileEquipmentInfo"), listC = objc_getClass("CTMobileEquipmentInfoList");
 	Class respC = Nil;
 	NSString *imei = kernel_string("kern.hakios.cellular_imei"), *iccid = kernel_string("kern.hakios.cellular_iccid");
+	NSString *imei2 = kernel_string("kern.hakios.cellular_imei2"), *iccid2 = kernel_string("kern.hakios.cellular_iccid2");
 	NSString *eid = kernel_string("kern.hakios.cellular_eid"), *fw = kernel_string("kern.hakios.cellular_fw");
 
 	if (!listed) {
 		listed = YES;
-		say("About: kernel values: IMEI %s, ICCID %s, EID %s, firmware %s", imei ? "known" : "NONE", iccid ? "known" : "NONE",
-		    eid ? "known" : "NONE", fw ? "known" : "NONE");
+		say("About: kernel values: IMEI %s, ICCID %s, IMEI2 %s, ICCID2 %s, EID %s, firmware %s", imei ? "known" : "NONE",
+		    iccid ? "known" : "NONE", imei2 ? "known" : "NONE", iccid2 ? "known" : "NONE", eid ? "known" : "NONE", fw ? "known" : "NONE");
 	}
 	respC = objc_getClass("CTXPCMobileEquipmentInfoResponse");
 	if (infoC == Nil || listC == Nil || imei == nil) {
 		return nil;
 	}
 	id info = [[[infoC alloc] init] autorelease];
-	unsigned set = fill_by_names(info, imei, iccid, eid, fw);
+	unsigned set = fill_by_names_slot(info, 1, imei, iccid, eid, fw);
 	id list = [[[listC alloc] init] autorelease];
 	NSMutableArray *lines = [NSMutableArray arrayWithObject:info];
-	NSString *imei2 = kernel_string("kern.hakios.cellular_imei2");
+	BOOL dual = sim2_active() || iccid2 != nil;
 
-	/* the second line, as on a dual-SIM iPhone: slot 2, its own IMEI, no SIM (no ICCID) */
+	/* slot 2: its own IMEI, and when SIM 2 is active, its own ICCID and firmware */
 	if (imei2 != nil) {
 		id info2 = [[[infoC alloc] init] autorelease];
 
-		fill_by_names(info2, imei2, nil, nil, nil);
+		fill_by_names_slot(info2, 2, imei2, iccid2, nil, dual ? fw : nil);
 		@try {
 			[info2 setValue:@2 forKey:@"slotId"];
 			[lines addObject:info2];
@@ -2284,16 +2285,22 @@ is_slot2_ctx(id context)
 }
 
 static NSString *
-modem_operator_for(id context)
+modem_operator_for_slot(int slot)
 {
 	char name[64] = "";
 	size_t n = sizeof(name) - 1;
-	const char *key = is_slot2_ctx(context) ? "kern.hakios.cellular2_operator" : "kern.hakios.cellular_operator";
+	const char *key = (slot == 2) ? "kern.hakios.cellular2_operator" : "kern.hakios.cellular_operator";
 
 	if (sysctlbyname(key, name, &n, NULL, 0) != 0 || name[0] == 0) {
 		return nil;
 	}
 	return [NSString stringWithUTF8String:name];
+}
+
+static NSString *
+modem_operator_for(id context)
+{
+	return modem_operator_for_slot(is_slot2_ctx(context) ? 2 : 1);
 }
 
 static NSString *
@@ -2346,7 +2353,7 @@ my_get_operator(id self, SEL _cmd, id c, id *error)
 static id
 my_get_localized_operator(id self, SEL _cmd, id c, id *error)
 {
-	NSString *name = modem_operator();
+	NSString *name = modem_operator_for(c);
 
 	say("%s -> %s", sel_getName(_cmd), name ? name.UTF8String : "(none: CommCenter asked)");
 	if (name == nil) return orig_get_localized_operator(self, _cmd, c, error);
@@ -2363,7 +2370,11 @@ my_get_localized_operator(id self, SEL _cmd, id c, id *error)
  * is the SIM's own name (kern.hakios.cellular_operator, from the modem), else the shortest bundle name. Its CarrierName and
  * Info.plist CFBundleVersion (Swisscom_ch: "Swisscom" 72.0.1) are the answers. Looked up once, in the background.
  */
-static NSString *bundle_carrier_name, *bundle_carrier_version;
+struct slot_bundle {
+	NSString *name;
+	NSString *version;
+};
+static struct slot_bundle slot_bundles[2];
 
 static int
 kernel_int(const char *name)
@@ -2375,30 +2386,48 @@ kernel_int(const char *name)
 }
 
 static void
-find_carrier_bundle(void)
+find_carrier_bundle_for_slot(int slot)
 {
 	NSString *root = @"/System/Library/Carrier Bundles/iPhone";
+	int idx = (slot == 2) ? 1 : 0;
+	const char *mcc_key = (slot == 2) ? "kern.hakios.cellular2_mcc" : "kern.hakios.cellular_mcc";
+	const char *mnc_key = (slot == 2) ? "kern.hakios.cellular2_mnc" : "kern.hakios.cellular_mnc";
 	int mcc = 0, mnc = 0;
 
-	for (int tries = 0; tries < 60 && (mcc = kernel_int("kern.hakios.cellular_mcc")) == 0; tries++) {
+	for (int tries = 0; tries < 60 && (mcc = kernel_int(mcc_key)) == 0 && (slot == 1 || sim2_active() || tries < 5); tries++) {
 		sleep(2);       /* (not registered yet) */
 	}
-	mnc = kernel_int("kern.hakios.cellular_mnc");
+	mnc = kernel_int(mnc_key);
 	if (mcc == 0) {
-		say("carrier bundle: no network from the modem");
+		say("carrier bundle (slot %d): no network from the modem", slot);
 		return;
 	}
+	/* (2026-12-24) Use the SIM's home MCC/MNC for Chinese SIMs so visited/shared PLMN (e.g. 460-11) does not pick the wrong carrier bundle */
+	NSString *iccid = kernel_string(slot == 2 ? "kern.hakios.cellular_iccid2" : "kern.hakios.cellular_iccid");
+	if (mcc == 460 && iccid.length >= 6 && [iccid hasPrefix:@"8986"]) {
+		NSString *op = [iccid substringWithRange:NSMakeRange(4, 2)];
+		if ([op isEqual:@"00"] || [op isEqual:@"02"] || [op isEqual:@"04"] || [op isEqual:@"07"] || [op isEqual:@"08"]) {
+			mnc = 0;
+		} else if ([op isEqual:@"01"] || [op isEqual:@"06"] || [op isEqual:@"09"]) {
+			mnc = 1;
+		} else if ([op isEqual:@"03"] || [op isEqual:@"05"] || [op isEqual:@"11"]) {
+			mnc = 11;
+		} else if ([op isEqual:@"15"]) {
+			mnc = 15;
+		}
+	}
 	NSArray *codes = @[ [NSString stringWithFormat:@"%03d%02d", mcc, mnc], [NSString stringWithFormat:@"%03d%03d", mcc, mnc] ];
-	NSString *sim = modem_operator();
+	NSString *sim = modem_operator_for_slot(slot);
 	/* (the answer kept for the next launch: About asked before the scan of 671 bundles was through, 11-24) */
-	NSString *cache = @"/var/mobile/Library/Caches/com.hakios.carrier-bundle.plist";
-	NSString *key = [NSString stringWithFormat:@"%@ %@", codes[0], sim ?: @""];
+	NSString *cache = (slot == 2) ? @"/var/mobile/Library/Caches/com.hakios.carrier-bundle-2.plist"
+	                              : @"/var/mobile/Library/Caches/com.hakios.carrier-bundle.plist";
+	NSString *key = [NSString stringWithFormat:@"v2 %@ %@", codes[0], sim ?: @""];
 	NSDictionary *kept = [NSDictionary dictionaryWithContentsOfFile:cache];
 	if ([kept[@"key"] isEqual:key] && [kept[@"name"] isKindOfClass:[NSString class]]) {
-		bundle_carrier_version = [kept[@"version"] copy];
-		bundle_carrier_name = [kept[@"name"] copy];
-		say("carrier bundle for %s: kept from the last launch -- \"%s\" %s", [codes[0] UTF8String], bundle_carrier_name.UTF8String,
-		    bundle_carrier_version ? bundle_carrier_version.UTF8String : "");
+		slot_bundles[idx].version = [kept[@"version"] copy];
+		slot_bundles[idx].name = [kept[@"name"] copy];
+		say("carrier bundle (slot %d) for %s: kept from the last launch -- \"%s\" %s", slot, [codes[0] UTF8String],
+		    slot_bundles[idx].name.UTF8String, slot_bundles[idx].version ? slot_bundles[idx].version.UTF8String : "");
 		return;
 	}
 	NSString *best = nil, *best_name = nil;
@@ -2413,7 +2442,7 @@ find_carrier_bundle(void)
 		seen += c != nil;
 		for (NSString *code in codes) ours = ours || [sims containsObject:code];
 		if (!ours) continue;
-		NSString *name = [c[@"CarrierName"] isKindOfClass:[NSString class]] ? c[@"CarrierName"] : nil;
+		NSString *name = [c[@"CarrierName"] isKindOfClass:[NSArray class]] ? nil : ([c[@"CarrierName"] isKindOfClass:[NSString class]] ? c[@"CarrierName"] : nil);
 		BOOL named = sim != nil && name != nil && [name caseInsensitiveCompare:sim] == NSOrderedSame;
 		BOOL best_named = sim != nil && best_name != nil && [best_name caseInsensitiveCompare:sim] == NSOrderedSame;
 
@@ -2425,16 +2454,26 @@ find_carrier_bundle(void)
 	}
 	[best_name autorelease];
 	if (best == nil) {
-		say("carrier bundle: none of %u lists %s (SIM \"%s\")", seen, [codes[0] UTF8String], sim ? sim.UTF8String : "");
+		say("carrier bundle (slot %d): none of %u lists %s (SIM \"%s\")", slot, seen, [codes[0] UTF8String], sim ? sim.UTF8String : "");
 		return;
 	}
 	NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[NSString stringWithFormat:@"%@/%@/Info.plist", root, best]];
-	bundle_carrier_version = [info[@"CFBundleVersion"] copy];
-	bundle_carrier_name = [(best_name ?: sim) copy];
-	[@{ @"key": key, @"name": bundle_carrier_name, @"version": bundle_carrier_version ?: @"", @"bundle": best }
+	slot_bundles[idx].version = [info[@"CFBundleVersion"] copy];
+	slot_bundles[idx].name = [(best_name ?: sim) copy];
+	[@{ @"key": key, @"name": slot_bundles[idx].name, @"version": slot_bundles[idx].version ?: @"", @"bundle": best }
 	    writeToFile:cache atomically:YES];
-	say("carrier bundle for %s (SIM \"%s\"): %s -- \"%s\" %s", [codes[0] UTF8String], sim ? sim.UTF8String : "", best.UTF8String,
-	    bundle_carrier_name ? bundle_carrier_name.UTF8String : "", bundle_carrier_version ? bundle_carrier_version.UTF8String : "");
+	say("carrier bundle (slot %d) for %s (SIM \"%s\"): %s -- \"%s\" %s", slot, [codes[0] UTF8String], sim ? sim.UTF8String : "",
+	    best.UTF8String, slot_bundles[idx].name ? slot_bundles[idx].name.UTF8String : "",
+	    slot_bundles[idx].version ? slot_bundles[idx].version.UTF8String : "");
+}
+
+static void
+find_carrier_bundle(void)
+{
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		@autoreleasepool { find_carrier_bundle_for_slot(2); }
+	});
+	find_carrier_bundle_for_slot(1);
 }
 
 static id (*orig_cache_carrier_name)(id, SEL, id);
@@ -2445,11 +2484,12 @@ static id
 my_cache_carrier_name(id self, SEL _cmd, id context)
 {
 	id theirs = orig_cache_carrier_name(self, _cmd, context);
-	NSString *mine = bundle_carrier_name ?: modem_operator();
+	int slot = is_slot2_ctx(context) ? 2 : 1;
+	NSString *mine = about_carrier_name_for_slot(slot);
 	static int said_cn;
 
-	if (said_cn++ < 4) say("About: carrierName: CommCenter's %s, ours %s", theirs ? [[theirs description] UTF8String] : "nil",
-	    mine ? mine.UTF8String : "nil");
+	if (said_cn++ < 6) say("About: carrierName (slot %d): CommCenter's %s, ours %s", slot,
+	    theirs ? [[theirs description] UTF8String] : "nil", mine ? mine.UTF8String : "nil");
 	return mine ?: theirs;
 }
 
@@ -2457,18 +2497,20 @@ static id
 my_cache_bundle_version(id self, SEL _cmd, id context)
 {
 	id theirs = orig_cache_bundle_version(self, _cmd, context);
+	int idx = is_slot2_ctx(context) ? 1 : 0;
+	NSString *mine = slot_bundles[idx].version;
 	static int said_bv;
 
-	if (said_bv++ < 4) say("About: carrierBundleVersion: CommCenter's %s, ours %s", theirs ? [[theirs description] UTF8String] : "nil",
-	    bundle_carrier_version ? bundle_carrier_version.UTF8String : "nil");
-	return bundle_carrier_version ?: theirs;
+	if (said_bv++ < 6) say("About: carrierBundleVersion (slot %d): CommCenter's %s, ours %s", idx + 1,
+	    theirs ? [[theirs description] UTF8String] : "nil", mine ? mine.UTF8String : "nil");
+	return mine ?: theirs;
 }
 
 static id
 my_reg_operator_name(id self, SEL _cmd, id context)
 {
 	id theirs = orig_reg_operator_name(self, _cmd, context);
-	NSString *mine = modem_operator();
+	NSString *mine = modem_operator_for(context);
 
 	return mine ?: theirs;
 }
@@ -2521,18 +2563,19 @@ my_sim_hw(id self, SEL _cmd, id context, id *error)
 	static int said;
 	Class cls;
 
-	if (context != nil && context == second_context() && from_about(__builtin_return_address(0)) &&
+	if (context != nil && is_slot2_ctx(context) && from_about(__builtin_return_address(0)) &&
 	    (cls = objc_getClass("CTSimHardwareInfo")) != Nil) {
 		id info = [[[cls alloc] init] autorelease];
+		int hw = (sim2_active() || kernel_string("kern.hakios.cellular_iccid2") != nil) ? 1 : 2;
 
 		@try {
-			[info setValue:@2 forKey:@"hardwareType"];
+			[info setValue:@(hw) forKey:@"hardwareType"];
 		} @catch (NSException *e) {
 			if (said++ < 2) say("About: CTSimHardwareInfo.hardwareType: %s", e.name.UTF8String);
 			return orig_sim_hw(self, _cmd, context, error);
 		}
 		if (error != NULL) *error = nil;
-		if (said++ < 2) say("About: SIM hardware of the second line answered (type 2)");
+		if (said++ < 4) say("About: SIM hardware of the second line answered (type %d)", hw);
 		return info;
 	}
 	return orig_sim_hw(self, _cmd, context, error);
@@ -3703,7 +3746,9 @@ __attribute__((used)) static struct { const void *replacement, *replacee; } hk_c
 
 /* (2026-12-15) the carrier name for Abouts equipment info: as the About pages own carrier row */
 static NSString *
-about_carrier_name(void)
+about_carrier_name_for_slot(int slot)
 {
-	return bundle_carrier_name ?: modem_operator();
+	int idx = (slot == 2) ? 1 : 0;
+
+	return slot_bundles[idx].name ?: modem_operator_for_slot(slot);
 }

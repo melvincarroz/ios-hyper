@@ -25,6 +25,7 @@
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <notify.h>
+#include <os/log.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <string.h>
@@ -100,6 +101,8 @@ say(const char *format, ...)
 		write(fd, line, (size_t)n);
 		close(fd);
 	}
+	line[n - 1] = 0;
+	os_log(OS_LOG_DEFAULT, "%{public}s", line);
 }
 
 /* ---- the calls: the modem's id <-> CallKit's UUID ---------------------------------------------------------------- */
@@ -117,6 +120,8 @@ static dispatch_queue_t queue;          /* everything of ours, and the provider'
 static dispatch_queue_t manager_q;
 static id manager, source, provider;    /* callservicesd's CXCallSourceManager; our CXInProcessCallSource, CXInProcessProvider */
 static int voice = -1;                  /* /dev/hakios-voice */
+static dispatch_source_t voice_timer;   /* kept statically so timer never drops */
+static void voice_poll(void);
 
 static struct hk_call *
 call_by_id(unsigned id)
@@ -171,8 +176,14 @@ voice_write(const char *format, ...)
 	va_start(ap, format);
 	n = vsnprintf(line, sizeof(line) - 1, format, ap);
 	va_end(ap);
-	if (voice < 0 || n <= 0) {
-		say("command NOT written: /dev/hakios-voice is not open");
+	if (n <= 0) {
+		return false;
+	}
+	if (voice < 0) {
+		voice_poll();
+	}
+	if (voice < 0) {
+		say("command NOT written: /dev/hakios-voice is not open (errno=%d: %s)", errno, strerror(errno));
 		return false;
 	}
 	line[n++] = '\n';
@@ -293,11 +304,13 @@ voice_poll(void)
 	if (voice < 0) {
 		voice = open("/dev/hakios-voice", O_RDWR | O_NONBLOCK);
 		if (voice < 0) {
-			static int told;
+			static int last_err = 0;
+			int e = errno;
 
-			if (!told++) {
-				say("/dev/hakios-voice cannot be opened (%s): no modem calls (needs ims=1 and a kernel with it at 0666)",
-				    strerror(errno));
+			if (e != last_err) {
+				last_err = e;
+				say("/dev/hakios-voice cannot be opened (%s, errno=%d): retrying",
+				    strerror(e), e);
 			}
 			return;
 		}
@@ -367,8 +380,26 @@ voice_poll(void)
 		}
 	}
 	number[n] = 0;
-	say("iOS DIALS (%zu digits)", n);
-	if (n == 0 || call_new(0, [action callUUID], 1) == NULL || !voice_write("D %s", number)) {
+	int sim_slot = 0;
+	if ([action respondsToSelector:sel_registerName("localSenderIdentityUUID")]) {
+		NSUUID *suuid = ((id (*)(id, SEL))objc_msgSend)(action, sel_registerName("localSenderIdentityUUID"));
+		NSString *us = suuid ? suuid.UUIDString : nil;
+		if ([us hasSuffix:@"000000000002"]) {
+			sim_slot = 2;
+		} else if ([us hasSuffix:@"000000000001"]) {
+			sim_slot = 1;
+		}
+	}
+	say("iOS DIALS (%zu digits, sim=%d)", n, sim_slot);
+	for (int i = 0; i < MAX_CALLS; i++) {
+		if (calls[i].used && calls[i].id == 0 && calls[i].direction == 1) {
+			say("cleaning stale unnumbered outgoing call before new dial");
+			[provider reportCallWithUUID:calls[i].uuid endedAtDate:[NSDate date] reason:CX_ENDED_FAILED];
+			call_forget(&calls[i]);
+		}
+	}
+	if (n == 0 || call_new(0, [action callUUID], 1) == NULL ||
+	    !(sim_slot == 2 ? voice_write("D2 %s", number) : sim_slot == 1 ? voice_write("D1 %s", number) : voice_write("D %s", number))) {
 		struct hk_call *c = call_by_uuid([action callUUID]);
 
 		if (c != NULL) {
@@ -882,6 +913,7 @@ calls_start(void)
 		voice_poll();
 	});
 	dispatch_resume(timer);
+	voice_timer = timer;
 	objc_setAssociatedObject(provider, "hk-timer", timer, OBJC_ASSOCIATION_RETAIN);
 	/* (all292) iOS's picked route (speaker / earpiece), once a second during a call */
 	dispatch_source_t route_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
@@ -1305,6 +1337,30 @@ ics_pick4_fn(id self, SEL _cmd, id identifier, long long provenance)
 }
 
 static void
+ics_request_fullscreen_if_needed(void)
+{
+	id appCls = objc_getClass("UIApplication");
+	id app = appCls ? [appCls performSelector:sel_registerName("sharedApplication")] : nil;
+	id del = app ? [app performSelector:sel_registerName("delegate")] : nil;
+	if (del == nil) {
+		return;
+	}
+	if ([del respondsToSelector:sel_registerName("isPresentingFullScreenCallUI")] &&
+	    ((BOOL (*)(id, SEL))objc_msgSend)(del, sel_registerName("isPresentingFullScreenCallUI"))) {
+		return;
+	}
+	if ([del respondsToSelector:sel_registerName("bannerPresentationManagerShowFullscreenUI")]) {
+		say("ics: requesting fullscreen call UI via bannerPresentationManagerShowFullscreenUI");
+		((void (*)(id, SEL))objc_msgSend)(del, sel_registerName("bannerPresentationManagerShowFullscreenUI"));
+	}
+	if ([del respondsToSelector:sel_registerName("requestFullScreenSpringBoardPresentationWithCompletion:")]) {
+		say("ics: requesting fullscreen call UI via requestFullScreenSpringBoardPresentationWithCompletion:");
+		((void (*)(id, SEL, id))objc_msgSend)(del,
+		    sel_registerName("requestFullScreenSpringBoardPresentationWithCompletion:"), nil);
+	}
+}
+
+static void
 ics_init(void)
 {
 	Class class = objc_getClass("TURouteController");
@@ -1376,6 +1432,26 @@ ics_init(void)
 			}
 		});
 	}
+	[[NSNotificationCenter defaultCenter] addObserverForName:@"TUCallCenterCallStatusChangedNotification"
+	                                                  object:nil
+	                                                   queue:[NSOperationQueue mainQueue]
+	                                              usingBlock:^(NSNotification *note) {
+		id call = note.object;
+		if (call == nil || ![call respondsToSelector:sel_registerName("status")]) {
+			return;
+		}
+		int st = ((int (*)(id, SEL))objc_msgSend)(call, sel_registerName("status"));
+		/* TUCallStatusSending=3, TUCallStatusReceiving=4 */
+		if (st == 3 || st == 4) {
+			ics_request_fullscreen_if_needed();
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 180 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+				if ([call respondsToSelector:sel_registerName("status")] &&
+				    ((int (*)(id, SEL))objc_msgSend)(call, sel_registerName("status")) == st) {
+					ics_request_fullscreen_if_needed();
+				}
+			});
+		}
+	}];
 }
 
 /* (callservicesd) the in-call screen's speaker picks, for the kernel */
@@ -1444,6 +1520,10 @@ tu_yes(id self, SEL _cmd)
 static IMP tu_dial1_was, tu_dial2_was;
 static unsigned tu_dials;       /* dials that went through TUCallCenter in this app */
 
+static int active_voice_slot(void);
+static id sender_identity_for_slot(int slot);
+static void set_voice_sim_slot(int slot);
+
 static id
 tu_fix_request(id req)
 {
@@ -1466,6 +1546,29 @@ tu_fix_request(id req)
 		if ([req respondsToSelector:sel_registerName("setPerformDialAssist:")]) {
 			((void (*)(id, SEL, BOOL))objc_msgSend)(req, sel_registerName("setPerformDialAssist:"), NO);
 		}
+		if ([req respondsToSelector:sel_registerName("originatingUIType")] &&
+		    [req respondsToSelector:sel_registerName("setOriginatingUIType:")]) {
+			long long ut = ((long long (*)(id, SEL))objc_msgSend)(req, sel_registerName("originatingUIType"));
+			if (ut == 0) {
+				((void (*)(id, SEL, long long))objc_msgSend)(req, sel_registerName("setOriginatingUIType:"), 1);
+			}
+		}
+		int slot = 0;
+		if ([req respondsToSelector:sel_registerName("localSenderIdentityUUID")]) {
+			NSUUID *u = ((id (*)(id, SEL))objc_msgSend)(req, sel_registerName("localSenderIdentityUUID"));
+			if ([u.UUIDString hasSuffix:@"000000000002"]) slot = 2;
+			else if ([u.UUIDString hasSuffix:@"000000000001"]) slot = 1;
+		}
+		if (slot == 0) {
+			slot = active_voice_slot();
+			id si = sender_identity_for_slot(slot);
+			NSUUID *u = [si respondsToSelector:sel_registerName("UUID")] ?
+			    ((id (*)(id, SEL))objc_msgSend)(si, sel_registerName("UUID")) : nil;
+			if (u && [req respondsToSelector:sel_registerName("setLocalSenderIdentityUUID:")]) {
+				((void (*)(id, SEL, id))objc_msgSend)(req, sel_registerName("setLocalSenderIdentityUUID:"), u);
+			}
+		}
+		set_voice_sim_slot(slot);
 	} @catch (NSException *e) {
 		say("tu-dial: exception %s", e.reason.UTF8String ?: "?");
 	}
@@ -1499,19 +1602,46 @@ kernel_int(const char *name, int otherwise)
 	return sysctlbyname(name, &v, &n, NULL, 0) == 0 ? v : otherwise;
 }
 
+static bool
+kernel_has_str(const char *name)
+{
+	char buf[64];
+	size_t n = sizeof(buf);
+
+	return sysctlbyname(name, buf, &n, NULL, 0) == 0 && buf[0] != 0;
+}
+
+static void
+set_voice_sim_slot(int slot)
+{
+	if (slot != 1 && slot != 2) return;
+	sysctlbyname("kern.hakios.cellular_voice_sim", NULL, NULL, &slot, sizeof(slot));
+}
+
+static int mp_selected_slot = 0; /* 0 = follow kern.hakios.cellular_voice_sim */
+
+static bool
+dual_sim_present(void)
+{
+	return kernel_int("kern.hakios.cellular2_registered", 0) != 0 ||
+	       kernel_has_str("kern.hakios.cellular_iccid2") ||
+	       kernel_has_str("kern.hakios.cellular2_operator");
+}
+
 static id
-make_fallback_sender_identity(void)
+sender_identity_for_slot(int slot)
 {
 	static id kept[2];
-	int slot = kernel_int("kern.hakios.cellular_voice_sim", 1) == 2 ? 2 : 1;
+	if (slot != 1 && slot != 2) slot = 1;
 	id cached = kept[slot - 1];
-	NSString *country = [[[NSLocale currentLocale] objectForKey:NSLocaleCountryCode] lowercaseString] ?: @"us";
-	NSString *name = slot == 2 ? @"SIM 2" : @"SIM 1", *small = slot == 2 ? @"2" : @"1";
-
 	if (cached != nil) return cached;
+
 	Class siCls = objc_getClass("TUSenderIdentity");
 	Class hCls = objc_getClass("TUHandle");
 	if (siCls == Nil) return nil;
+	NSString *country = [[[NSLocale currentLocale] objectForKey:NSLocaleCountryCode] lowercaseString] ?: @"cn";
+	NSString *name = slot == 2 ? @"副号" : @"主号";
+	NSString *small = slot == 2 ? @"副" : @"主";
 	NSUUID *u = [[NSUUID alloc] initWithUUIDString:slot == 2 ? @"00000000-0000-0000-0000-000000000002" : @"00000000-0000-0000-0000-000000000001"];
 	id handle = hCls ? ((id (*)(id, SEL, NSInteger, id))objc_msgSend)([hCls alloc],
 	    sel_registerName("initWithType:value:"), 2, @"") : nil;
@@ -1519,13 +1649,35 @@ make_fallback_sender_identity(void)
 	SEL s5 = sel_registerName("initWithUUID:accountUUID:ISOCountryCode:localizedName:localizedShortName:localizedServiceName:handle:");
 	if ([siCls instancesRespondToSelector:s5]) {
 		cached = ((id (*)(id, SEL, id, id, id, id, id, id, id))objc_msgSend)([siCls alloc], s5,
-		    u, u, country, name, small, @"Cellular", handle);
+		    u, u, country, name, small, @"蜂窝网络", handle);
 	} else if ([siCls instancesRespondToSelector:s4]) {
 		cached = ((id (*)(id, SEL, id, id, id, id, id))objc_msgSend)([siCls alloc], s4,
 		    u, u, name, small, handle);
 	}
 	kept[slot - 1] = cached;
 	return cached;
+}
+
+static NSArray *
+make_all_sender_identities(void)
+{
+	NSMutableArray *arr = [NSMutableArray array];
+	id s1 = sender_identity_for_slot(1);
+	if (s1) [arr addObject:s1];
+	if (dual_sim_present()) {
+		id s2 = sender_identity_for_slot(2);
+		if (s2) [arr addObject:s2];
+	}
+	return arr;
+}
+
+static int
+active_voice_slot(void)
+{
+	if (mp_selected_slot == 1 || mp_selected_slot == 2) {
+		return mp_selected_slot;
+	}
+	return kernel_int("kern.hakios.cellular_voice_sim", 1) == 2 ? 2 : 1;
 }
 
 static IMP tu_prioritized_si_was, tu_si_was;
@@ -1538,8 +1690,8 @@ tu_prioritized_si_fn(id self, SEL _cmd)
 		BOOL isTel = [self respondsToSelector:@selector(isTelephonyProvider)] &&
 		    ((BOOL (*)(id, SEL))objc_msgSend)(self, sel_registerName("isTelephonyProvider"));
 		if (isTel) {
-			id si = make_fallback_sender_identity();
-			if (si != nil) return [NSOrderedSet orderedSetWithObject:si];
+			NSArray *list = make_all_sender_identities();
+			if (list.count > 0) return [NSOrderedSet orderedSetWithArray:list];
 		}
 	}
 	return r;
@@ -1553,8 +1705,8 @@ tu_si_fn(id self, SEL _cmd)
 		BOOL isTel = [self respondsToSelector:@selector(isTelephonyProvider)] &&
 		    ((BOOL (*)(id, SEL))objc_msgSend)(self, sel_registerName("isTelephonyProvider"));
 		if (isTel) {
-			id si = make_fallback_sender_identity();
-			if (si != nil) return [NSSet setWithObject:si];
+			NSArray *list = make_all_sender_identities();
+			if (list.count > 0) return [NSSet setWithArray:list];
 		}
 	}
 	return r;
@@ -1641,6 +1793,8 @@ calls_manager_hook_try(void)
 	    manager_init_was != NULL, manager_init3_was != NULL, manager_add_was != NULL, manager_sources_was != NULL);
 }
 
+static void mp_ui_hooks_try(void);
+
 static void
 calls_image_added(__unused const struct mach_header *mh, __unused intptr_t slide)
 {
@@ -1652,6 +1806,9 @@ calls_image_added(__unused const struct mach_header *mh, __unused intptr_t slide
 	}
 	if (!calls_tu_hook_done) {
 		calls_tu_hook_try();
+	}
+	if (strcmp(getprogname(), "MobilePhone") == 0) {
+		mp_ui_hooks_try();
 	}
 }
 
@@ -1800,6 +1957,195 @@ mp_send_action_fn(id self, SEL _cmd, SEL action, id target, id event)
 	}
 }
 
+static BOOL mp_dial_with_tu_request(id req)
+{
+	Class ccCls = objc_getClass("TUCallCenter");
+	if (req == nil || ccCls == Nil) return NO;
+	tu_fix_request(req);
+	id cc = [ccCls performSelector:sel_registerName("sharedInstance")];
+	if (cc != nil && [cc respondsToSelector:sel_registerName("dialWithRequest:")]) {
+		tu_dials++;
+		say("mp-dial: direct -[TUCallCenter dialWithRequest:] (slot=%d)", active_voice_slot());
+		id call = ((id (*)(id, SEL, id))objc_msgSend)(cc, sel_registerName("dialWithRequest:"), req);
+		say("mp-dial: direct dialWithRequest returned %s", call ? object_getClassName(call) : "nil");
+		return YES;
+	}
+	return NO;
+}
+
+static IMP dialer_dial_req_was, uiapp_open_url_was;
+static IMP dialer_multi_sim_was, dialer_enable_sim_was, dialer_sel_si_was;
+static IMP keypad_handle_si_was, caui_current_was, tab_show_was;
+
+static void
+mp_dialer_dial_req_fn(id self, SEL _cmd, id req)
+{
+	if (mp_dial_with_tu_request(req)) {
+		return;
+	}
+	if (dialer_dial_req_was) {
+		((void (*)(id, SEL, id))dialer_dial_req_was)(self, _cmd, req);
+	}
+}
+
+static void
+mp_open_url_fn(id self, SEL _cmd, NSURL *url, NSDictionary *options, void (^completion)(BOOL))
+{
+	NSString *scheme = url.scheme.lowercaseString;
+	if ([scheme isEqualToString:@"tel"] || [scheme isEqualToString:@"telprompt"]) {
+		Class drCls = objc_getClass("TUDialRequest");
+		id req = (drCls && [drCls instancesRespondToSelector:sel_registerName("initWithURL:")]) ?
+		    ((id (*)(id, SEL, id))objc_msgSend)([drCls alloc], sel_registerName("initWithURL:"), url) : nil;
+		if (req != nil && mp_dial_with_tu_request(req)) {
+			if (completion) completion(YES);
+			return;
+		}
+	}
+	if (uiapp_open_url_was) {
+		((void (*)(id, SEL, id, id, id))uiapp_open_url_was)(self, _cmd, url, options, completion);
+	}
+}
+
+static BOOL
+mp_device_has_multi_sim_fn(id self, SEL _cmd)
+{
+	if (dual_sim_present()) return YES;
+	return dialer_multi_sim_was ? ((BOOL (*)(id, SEL))dialer_multi_sim_was)(self, _cmd) : NO;
+}
+
+static BOOL
+mp_enable_dual_sim_menu_fn(id self, SEL _cmd)
+{
+	if (dual_sim_present()) return YES;
+	return dialer_enable_sim_was ? ((BOOL (*)(id, SEL))dialer_enable_sim_was)(self, _cmd) : NO;
+}
+
+static id
+mp_selected_sender_identity_fn(id self, SEL _cmd)
+{
+	id r = dialer_sel_si_was ? ((id (*)(id, SEL))dialer_sel_si_was)(self, _cmd) : nil;
+	if (r != nil) return r;
+	return sender_identity_for_slot(active_voice_slot());
+}
+
+static BOOL
+mp_hide_delete_no_fn(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return NO;
+}
+
+static void
+mp_keypad_handle_si_fn(id self, SEL _cmd, id si)
+{
+	if (si != nil && [si respondsToSelector:sel_registerName("UUID")]) {
+		NSUUID *u = ((id (*)(id, SEL))objc_msgSend)(si, sel_registerName("UUID"));
+		int slot = [u.UUIDString hasSuffix:@"000000000002"] ? 2 : 1;
+		mp_selected_slot = slot;
+		set_voice_sim_slot(slot);
+		say("mp-sim: user picked slot %d via keypad menu", slot);
+	}
+	if (keypad_handle_si_was) {
+		((void (*)(id, SEL, id))keypad_handle_si_was)(self, _cmd, si);
+	}
+}
+
+static id
+mp_caui_current_fn(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	/* Classic 5-tab Phone UI (Favorites, Recents, Contacts, Keypad, Voicemail) */
+	return nil;
+}
+
+static void
+mp_tab_show_fn(id self, SEL _cmd, BOOL fav, BOOL rec, BOOL con, BOOL key, BOOL vm, BOOL prewarm, BOOL hosted)
+{
+	if (!prewarm && !hosted) {
+		fav = YES;
+		rec = YES;
+		con = YES;
+		key = YES;
+		vm = YES;
+	}
+	if (tab_show_was) {
+		((void (*)(id, SEL, BOOL, BOOL, BOOL, BOOL, BOOL, BOOL, BOOL))tab_show_was)(
+		    self, _cmd, fav, rec, con, key, vm, prewarm, hosted);
+	}
+}
+
+static void
+mp_ui_hooks_try(void)
+{
+	static bool did_caui, did_tab, did_dialer, did_keypad, did_app;
+	if (!did_caui) {
+		Class c = objc_getClass("CAUILayoutManager");
+		if (c != Nil) {
+			Method m = class_getInstanceMethod(c, sel_registerName("current"));
+			if (m) {
+				caui_current_was = method_setImplementation(m, (IMP)mp_caui_current_fn);
+				did_caui = true;
+				say("mp-ui: hooked -[CAUILayoutManager current] -> classic 5-tab");
+			}
+		}
+	}
+	if (!did_tab) {
+		Class c = objc_getClass("PhoneTabBarController");
+		if (c != Nil) {
+			Method m = class_getInstanceMethod(c,
+			    sel_registerName("showFavoritesTab:recentsTab:contactsTab:keypadTab:voicemailTab:prewarm:hostedInRemoteViewController:"));
+			if (m) {
+				tab_show_was = method_setImplementation(m, (IMP)mp_tab_show_fn);
+				did_tab = true;
+				say("mp-ui: hooked -[PhoneTabBarController showFavoritesTab:...]");
+			}
+		}
+	}
+	if (!did_dialer) {
+		Class c = objc_getClass("DialerController");
+		if (c != Nil) {
+			Method m1 = class_getInstanceMethod(c, sel_registerName("_dialWithRequest:"));
+			if (m1) dialer_dial_req_was = method_setImplementation(m1, (IMP)mp_dialer_dial_req_fn);
+			Method m2 = class_getInstanceMethod(c, sel_registerName("deviceHasMultipleSIM"));
+			if (m2) dialer_multi_sim_was = method_setImplementation(m2, (IMP)mp_device_has_multi_sim_fn);
+			Method m3 = class_getInstanceMethod(c, sel_registerName("enableDualSimMenu"));
+			if (m3) dialer_enable_sim_was = method_setImplementation(m3, (IMP)mp_enable_dual_sim_menu_fn);
+			Method m4 = class_getInstanceMethod(c, sel_registerName("selectedSenderIdentity"));
+			if (m4) dialer_sel_si_was = method_setImplementation(m4, (IMP)mp_selected_sender_identity_fn);
+			Method m5 = class_getInstanceMethod(c, sel_registerName("shouldHideDeleteButtonWhenEmpty"));
+			if (m5) method_setImplementation(m5, (IMP)mp_hide_delete_no_fn);
+			did_dialer = true;
+			say("mp-ui: hooked DialerController (dial=%d multi=%d menu=%d sel=%d)",
+			    dialer_dial_req_was != NULL, dialer_multi_sim_was != NULL,
+			    dialer_enable_sim_was != NULL, dialer_sel_si_was != NULL);
+		}
+	}
+	if (!did_keypad) {
+		Class c = objc_getClass("MPKeypadViewController");
+		if (c != Nil) {
+			Method m = class_getInstanceMethod(c, sel_registerName("handleSelectedSenderIdentity:"));
+			if (m) {
+				keypad_handle_si_was = method_setImplementation(m, (IMP)mp_keypad_handle_si_fn);
+				did_keypad = true;
+				say("mp-ui: hooked -[MPKeypadViewController handleSelectedSenderIdentity:]");
+			}
+		}
+	}
+	if (!did_app) {
+		Class c = objc_getClass("UIApplication");
+		if (c != Nil) {
+			Method m = class_getInstanceMethod(c, sel_registerName("openURL:options:completionHandler:"));
+			if (m) {
+				uiapp_open_url_was = method_setImplementation(m, (IMP)mp_open_url_fn);
+				did_app = true;
+				say("mp-ui: hooked -[UIApplication openURL:options:completionHandler:] (tel:)");
+			}
+		}
+	}
+}
+
 static void
 mp_hook_install(void)
 {
@@ -1811,6 +2157,7 @@ mp_hook_install(void)
 			say("mp-hooks: hooked -[UIControl sendAction:to:forEvent:]");
 		}
 	}
+	mp_ui_hooks_try();
 }
 
 __attribute__((constructor)) static void
@@ -1820,11 +2167,17 @@ calls_init(void)
 		ics_init();
 		return;
 	}
+	if (strcmp(getprogname(), "SpringBoard") == 0) {
+		calls_tu_hook_try();
+		_dyld_register_func_for_add_image(calls_image_added);
+		say("SpringBoard loaded: TUCallCapabilities/TUDialRequest hooks active");
+		return;
+	}
 	if (strcmp(getprogname(), "MobilePhone") == 0) {
 		calls_tu_hook_try();
 		mp_hook_install();
 		_dyld_register_func_for_add_image(calls_image_added);
-		say("MobilePhone loaded: TUCallCapabilities/TUCallCenter hooks active");
+		say("MobilePhone loaded: TUCallCapabilities/TUCallCenter/Dialer UI hooks active");
 		return;
 	}
 
