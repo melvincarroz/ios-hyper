@@ -266,8 +266,21 @@ main(void)
 	join("2.4 GHz", (struct air){ 0, 0, 0, 1, 1, 1 });
 	expect(2462, 21, 21, 0); offered(0);
 
+	/* this access point's channel is 160 MHz wide: 5490-5650, its first 80 MHz are 5490-5570 */
+	join("160 MHz with HE", wide);
+	expect(5570, 20, 20, 1); offered(1);
+	CHECK(word(assoc + 24) & 0x40000000, "160 MHz for the access point");
+	CHECK(asked(255, 35)[1] == 26 && (asked(255, 35)[9] & 8), "HE's 160 MHz offered, with its rates");
+
+	a = wide; a.answers_he = 0;
+	join("160 MHz, no HE in the answer", a);
+	expect(5570, 20, 15, 1);
+
+	peach_station_max_bw = 80;
 	join("80 MHz with HE", wide);
 	expect(5530, 18, 18, 1); offered(1);
+	CHECK(!(word(assoc + 24) & 0x40000000), "not 160 MHz for the access point");
+	CHECK(asked(255, 35)[1] == 22 && !(asked(255, 35)[9] & 8), "HE's 160 MHz not offered");
 	CHECK(station.association.vht_nss == 2 && station.association.he_nss == 2, "two streams");
 	CHECK(word(assoc + 56) == 0x0f8b79b2, "the access point's VHT capabilities");
 

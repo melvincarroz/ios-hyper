@@ -2516,7 +2516,7 @@ hakios_pk_start(void)
 	while (!err) {
 		unsigned rsn_phase;
 		uint64_t rx_before = wifi_rx.received, tx_before = wifi_tx.submitted;
-		static unsigned pk_idle_polls, pk_busy_streak;
+		static unsigned pk_idle_polls;
 		extern bool pk_has_tx_pending(void);
 		extern void pk_wait_us(unsigned us);
 
@@ -2761,28 +2761,24 @@ hakios_pk_start(void)
 
 			if (wifi_awdl_waits()) {
 				pk_idle_polls = 0;
-				pk_busy_streak = 0;
 				sleep_us_val = 200;
 			} else if (!wifi_tx.bound) {
 				pk_idle_polls = 0;
-				pk_busy_streak = 0;
 				sleep_us_val = 5000;
 			} else if (wifi_rx.received != rx_before || wifi_tx.submitted != tx_before ||
 			    pk_has_tx_pending() || wifi_station.ba_pending || wifi_rsn.tx_action != 0) {
-				/* Active data burst: drain continuously without a 1 ms hard sleep; yield briefly every 16 rounds. */
+				/*
+				 * Traffic: a short sleep after every round (it was 1 ms), not a core kept busy. At 1 Gb/s some 20 frames
+				 * come in 250 us and there are 1024 buffers; something to send ends the sleep at once.
+				 */
 				pk_idle_polls = 0;
-				if (++pk_busy_streak >= 16u) {
-					pk_busy_streak = 0;
-					sleep_us_val = 50;
-				}
+				sleep_us_val = 250;
 			} else if (wifi_net_state != PeachNetOnline) {
 				pk_idle_polls = 0;
-				pk_busy_streak = 0;
 				sleep_us_val = 500;
 			} else {
 				bool screen_off = (hakios_backlight_power != NULL && hakios_backlight_power() == 0);
 
-				pk_busy_streak = 0;
 				if (pk_idle_polls < 1000u) {
 					pk_idle_polls++;
 				}
@@ -3557,7 +3553,7 @@ sysctl_hakios_wifi_sar(struct sysctl_oid *oidp, __unused void *arg1, __unused in
 	return error;
 }
 SYSCTL_PROC(_hw, OID_AUTO, hakios_wifi_sar, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_hakios_wifi_sar, "I", "Peach Wi-Fi WMI SAR TX power limit dBm (0=off, default 30)");
+    0, 0, sysctl_hakios_wifi_sar, "I", "Peach Wi-Fi WMI SAR TX power limit dBm (0=off, the default)");
 
 static int
 sysctl_hakios_wifi_scan_now(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)

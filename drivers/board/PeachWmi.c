@@ -42,7 +42,7 @@ static void tlv(unsigned char *p, unsigned tag, unsigned bytes) { p32(p, tag << 
 static int bad(PeachWmi *w) { return w->error = PeachCeProtocol; }
 unsigned peach_wmi_chain_mask; /* (HakiOS) 0: the firmware's chains; else only these (nw_pk_chains) */
 unsigned peach_wmi_scan_active = 0; /* (HakiOS) 0: safe passive scan (default); 1: passive + ALLOW_HT/VHT/HE */
-unsigned peach_wmi_txpower_sar = 30; /* (HakiOS) 0: omit; >0: WMI_PDEV_PARAM_TXPOWER_LIMIT2G/5G SAR cap (dBm) */
+unsigned peach_wmi_txpower_sar = 0; /* (HakiOS) 0: omit, the firmware keeps its own limits; >0: WMI_PDEV_PARAM_TXPOWER_LIMIT2G/5G SAR cap (dBm) */
 unsigned peach_wmi_idle_ps = 0; /* (HakiOS) 0: disable WMI_PDEV_PARAM_IDLE_PS_CONFIG; 1: enable IMPS */
 unsigned peach_wmi_dpd = 1; /* (HakiOS) 1: default; 0: WMI_PDEV_PARAM_DPD_ENABLE 0 */
 static PeachWmiPeer *peer_find(PeachWmi *w, const unsigned char mac[6])
