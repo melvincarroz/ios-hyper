@@ -41,6 +41,10 @@ static void p32(void *p, uint32_t v) { memcpy(p, &v, 4); }
 static void tlv(unsigned char *p, unsigned tag, unsigned bytes) { p32(p, tag << 16 | bytes); }
 static int bad(PeachWmi *w) { return w->error = PeachCeProtocol; }
 unsigned peach_wmi_chain_mask; /* (HakiOS) 0: the firmware's chains; else only these (nw_pk_chains) */
+unsigned peach_wmi_scan_active = 0; /* (HakiOS) 0: safe passive scan (default); 1: passive + ALLOW_HT/VHT/HE */
+unsigned peach_wmi_txpower_sar = 30; /* (HakiOS) 0: omit; >0: WMI_PDEV_PARAM_TXPOWER_LIMIT2G/5G SAR cap (dBm) */
+unsigned peach_wmi_idle_ps = 0; /* (HakiOS) 0: disable WMI_PDEV_PARAM_IDLE_PS_CONFIG; 1: enable IMPS */
+unsigned peach_wmi_dpd = 1; /* (HakiOS) 1: default; 0: WMI_PDEV_PARAM_DPD_ENABLE 0 */
 static PeachWmiPeer *peer_find(PeachWmi *w, const unsigned char mac[6])
 {
     for (unsigned i = 0; i < PEACH_WMI_PEERS; i++)
@@ -173,7 +177,12 @@ static int radio_capabilities(PeachWmi *w, const unsigned char *p, size_t n)
                     }
                     if (type < 16 && rank[type] && (modes[i].phys & (modes[i].phys - 1)) && pdev > 1 && pdev < 4 &&
                         (!w->dual_valid || rank[type] > rank[w->dual_type])) {
+                        unsigned dbands = u32(v + 20);
                         w->dual_valid = 1; w->dual_mode = id; w->dual_type = type; w->dual_pdev = pdev;
+                        w->dual_tx_chains = ((dbands & 1) ? u32(v + 52) : 0) |
+                                            ((dbands & 2) ? u32(v + 84) : 0);
+                        w->dual_rx_chains = ((dbands & 1) ? u32(v + 56) : 0) |
+                                            ((dbands & 2) ? u32(v + 88) : 0);
                     }
                 }
                 /* Explicit single-PHY mode, advertised by this firmware.
@@ -475,8 +484,19 @@ void peach_wmi_receive(PeachWmi *w, const void *packet, size_t n)
     unsigned tag = u32(p) >> 16, len = u32(p) & 0xffff;
     w->last_event = id; w->last_tag = tag;
     switch (id) {
-    case 0x4002: /* WMI_CHAN_INFO_EVENTID: initial scan RF evidence */
+    case 0x4002: /* WMI_CHAN_INFO_EVENTID: scan RF evidence per channel */
         if (tag != 38 || len < 56) { bad(w); return; }
+        {
+            uint32_t freq = u32(p + 8), cerr = u32(p + 4);
+            uint32_t rxf = u32(p + 36), rxc = u32(p + 20), cyc = u32(p + 24);
+            int32_t nf = (int32_t)u32(p + 16);
+            unsigned ci = 0;
+            while (ci < w->chan_info_count && w->chan_info[ci].frequency != freq) ci++;
+            if (ci == w->chan_info_count && ci < PEACH_WMI_SCAN_CHANNELS) w->chan_info_count++;
+            if (ci < PEACH_WMI_SCAN_CHANNELS) {
+                w->chan_info[ci] = (PeachWmiChanInfo){ freq, cerr, rxf, rxc, cyc, nf };
+            }
+        }
         if (w->scan_id == 0xa001) {
             report(w, "WMI channel MHz/error", u32(p + 8), u32(p + 4));
             report(w, "WMI channel RX frames/clear", u32(p + 36), u32(p + 20));
@@ -833,6 +853,63 @@ int peach_wmi_wait_services(PeachWmi *w)
     if (!w->radio.valid) return bad(w);
     return 0;
 }
+static int set_pdev_param_on(PeachWmi *w, unsigned pdev, unsigned param, uint32_t value)
+{
+    memset(w->command, 0, 20);
+    tlv(w->command + 4, 82, 12); /* wmi_pdev_set_param_cmd_fixed_param */
+    p32(w->command + 8, pdev);
+    p32(w->command + 12, param);
+    p32(w->command + 16, value);
+    return send_command(w, 0x4003, 20);
+}
+static int set_pdev_param(PeachWmi *w, unsigned param, uint32_t value)
+{
+    return set_pdev_param_on(w, w->radio.pdev, param, value);
+}
+static unsigned has_dual_pdev(const PeachWmi *w)
+{
+    return peach_wmi_init_dual && w->dual_valid && w->dual_pdev && w->dual_pdev != w->radio.pdev;
+}
+static void mask_dual_chains(const PeachWmi *w, unsigned mask, uint32_t *tx_out, uint32_t *rx_out)
+{
+    uint32_t tx = w->dual_tx_chains ? w->dual_tx_chains : w->radio.tx_chains;
+    uint32_t rx = w->dual_rx_chains ? w->dual_rx_chains : w->radio.rx_chains;
+    if (mask && (tx & mask) && (rx & mask)) {
+        tx &= mask; rx &= mask;
+    }
+    *tx_out = tx; *rx_out = rx;
+}
+int peach_wmi_set_chains(PeachWmi *w, unsigned mask)
+{
+    if (!w || w->phase != 2 || !w->ready || !w->radio.valid) return PeachMhiInvalid;
+    uint32_t tx = w->radio.tx_chains, rx = w->radio.rx_chains;
+    if (mask && (tx & mask) && (rx & mask)) {
+        tx &= mask; rx &= mask;
+    }
+    WTRY(w, set_pdev_param(w, 1, tx)); /* TX_CHAIN_MASK */
+    WTRY(w, set_pdev_param(w, 2, rx)); /* RX_CHAIN_MASK */
+    if (has_dual_pdev(w)) {
+        uint32_t dtx, drx;
+        mask_dual_chains(w, mask, &dtx, &drx);
+        WTRY(w, set_pdev_param_on(w, w->dual_pdev, 1, dtx));
+        WTRY(w, set_pdev_param_on(w, w->dual_pdev, 2, drx));
+    }
+    report(w, "WMI TX/RX chain masks applied", tx, rx);
+    return 0;
+}
+int peach_wmi_set_sar(PeachWmi *w, unsigned sar)
+{
+    if (!w || w->phase != 2 || !w->ready || !w->radio.valid || !sar) return PeachMhiInvalid;
+    uint32_t v = (1u << 8) | (sar & 0xffu); /* WMI_PDEV_PARAM_TXPOWER_REASON_SAR */
+    WTRY(w, set_pdev_param(w, 3, v)); /* WMI_PDEV_PARAM_TXPOWER_LIMIT2G */
+    WTRY(w, set_pdev_param(w, 4, v)); /* WMI_PDEV_PARAM_TXPOWER_LIMIT5G */
+    if (has_dual_pdev(w)) {
+        WTRY(w, set_pdev_param_on(w, w->dual_pdev, 3, v));
+        WTRY(w, set_pdev_param_on(w, w->dual_pdev, 4, v));
+    }
+    report(w, "WMI SAR 2G/5G power limit submitted", sar, v);
+    return 0;
+}
 int peach_wmi_bootstrap(PeachWmi *w)
 {
     int err = peach_wmi_wait_services(w);
@@ -855,15 +932,35 @@ int peach_wmi_bootstrap(PeachWmi *w)
     /* ath12k_mac_start applies the advertised antenna masks after READY.
      * INIT's resource limits alone are not the runtime PDEV configuration.
      * This command has no ACK; only subsequent received frames prove RX. */
-    for (unsigned parameter = 1; parameter <= 2; parameter++) {
-        memset(w->command, 0, 20);
-        tlv(w->command + 4, 82, 12); /* wmi_pdev_set_param_cmd_fixed_param */
-        p32(w->command + 8, w->radio.pdev);
-        p32(w->command + 12, parameter); /* TX_CHAIN_MASK / RX_CHAIN_MASK */
-        p32(w->command + 16, parameter == 1 ? w->radio.tx_chains : w->radio.rx_chains);
-        WTRY(w, send_command(w, 0x4003, 20));
+    WTRY(w, set_pdev_param(w, 1, w->radio.tx_chains)); /* TX_CHAIN_MASK */
+    WTRY(w, set_pdev_param(w, 2, w->radio.rx_chains)); /* RX_CHAIN_MASK */
+    if (has_dual_pdev(w)) {
+        uint32_t dtx, drx;
+        mask_dual_chains(w, peach_wmi_chain_mask, &dtx, &drx);
+        WTRY(w, set_pdev_param_on(w, w->dual_pdev, 1, dtx));
+        WTRY(w, set_pdev_param_on(w, w->dual_pdev, 2, drx));
     }
     report(w, "WMI TX/RX antenna masks submitted", w->radio.tx_chains, w->radio.rx_chains);
+    if (peach_wmi_txpower_sar > 0) {
+        uint32_t sar_val = (1u << 8) | (peach_wmi_txpower_sar & 0xffu);
+        WTRY(w, set_pdev_param(w, 3, sar_val)); /* WMI_PDEV_PARAM_TXPOWER_LIMIT2G */
+        WTRY(w, set_pdev_param(w, 4, sar_val)); /* WMI_PDEV_PARAM_TXPOWER_LIMIT5G */
+        if (has_dual_pdev(w)) {
+            WTRY(w, set_pdev_param_on(w, w->dual_pdev, 3, sar_val));
+            WTRY(w, set_pdev_param_on(w, w->dual_pdev, 4, sar_val));
+        }
+        report(w, "WMI SAR TX power limit submitted", peach_wmi_txpower_sar, sar_val);
+    }
+    WTRY(w, set_pdev_param(w, 0x2c, peach_wmi_idle_ps ? 1u : 0u)); /* WMI_PDEV_PARAM_IDLE_PS_CONFIG */
+    if (has_dual_pdev(w)) {
+        WTRY(w, set_pdev_param_on(w, w->dual_pdev, 0x2c, peach_wmi_idle_ps ? 1u : 0u));
+    }
+    if (peach_wmi_dpd == 0) {
+        WTRY(w, set_pdev_param(w, 0x66, 0)); /* WMI_PDEV_PARAM_DPD_ENABLE */
+        if (has_dual_pdev(w)) {
+            WTRY(w, set_pdev_param_on(w, w->dual_pdev, 0x66, 0));
+        }
+    }
     w->phase = 2;
     return 0;
 }
@@ -963,7 +1060,8 @@ static int scan_channel(PeachWmi *w, unsigned frequency, unsigned band)
         const PeachWmiRegRule *rule = &r->rules[i];
         if (frequency - 10 < (rule->frequencies & 0xffff) || frequency + 10 > rule->frequencies >> 16)
             continue;
-        if ((rule->bandwidth_power & 0xffff) < 20 || (rule->flags & 0xffff) & ~15u) return 0;
+        /* Allow advisory regulatory bits above low 4 bits (e.g. CN 5 GHz NO_OUTDOOR 0x10 / NO_IR 0x20 / AUTO_BW 0x800). */
+        if ((rule->bandwidth_power & 0xffff) < 20) return 0;
         unsigned p = (rule->bandwidth_power >> 16) & 255, a = rule->bandwidth_power >> 24;
         if (p > 127 || a > 127) return 0;
         if (p < power) power = p;
@@ -995,7 +1093,13 @@ static int configure_scan_channels(PeachWmi *w)
         const PeachWmiScanChannel *c = &w->channels[i];
         tlv(p, TAG_CHANNEL, 24); p32(p + 4, c->frequency); p32(p + 8, c->frequency);
         unsigned mode = c->frequency < 2500 ? ((c->flags & 4) ? 2 : 1) : 0;
-        p32(p + 16, mode | 1u << 7 | ((c->flags & 2) ? 1u << 10 : 0));
+        unsigned dfs = (c->flags & 0x0a) ? 1u : 0u;
+        unsigned info = mode | (1u << 7) | (dfs ? (1u << 10) : 0u);
+        if (peach_wmi_scan_active) {
+            /* Keep PASSIVE (no probe TX before association), only advertise HT/VHT/HE RX capability. */
+            info |= (1u << 11) | (1u << 12) | (1u << 17);
+        }
+        p32(p + 16, info);
         p32(p + 20, c->power << 8 | c->power << 16);
         p32(p + 24, c->antenna | c->power << 8); /* 20MHz width enum=0 */
     }
@@ -1033,24 +1137,18 @@ static int create_scan_vdev(PeachWmi *w)
     report(w, "WMI vdev TX/RX Ethernet encapsulation submitted", 2, 2);
     return 0;
 }
-int peach_wmi_passive_scan(PeachWmi *w)
+static int run_scan(PeachWmi *w, unsigned active)
 {
-    if (!w || w->phase != 2 || !w->ready || !w->radio.valid || w->radio.phy >= 3 ||
-        w->scan_active || w->vdev_stop_sent || (w->vdev_start_sent && !w->vdev_up_sent))
-        return PeachMhiInvalid;
-    if (w->error) return w->error;
     PeachWmiRegDomain *r = &w->regulatory[w->radio.phy];
-    uint64_t end = w->htc->ops.now_us(w->htc->ops.context) + 10000000;
-    while (!r->valid) {
-        WTRY(w, progress(w));
-        if (r->status) return bad(w);
-        if (w->htc->ops.now_us(w->htc->ops.context) >= end) return w->error = PeachMhiTimeout;
-        if (!r->valid) w->htc->ops.sleep_us(w->htc->ops.context, 1000);
-    }
+    unsigned saved_active = peach_wmi_scan_active;
+    peach_wmi_scan_active = active;
     w->scan_done = w->scan_finished = 0;
+    w->chan_info_count = 0;
     w->scan_reg_generation = r->generation;
-    WTRY(w, configure_scan_channels(w));
-    WTRY(w, create_scan_vdev(w));
+    int err = configure_scan_channels(w);
+    if (!err) err = create_scan_vdev(w);
+    peach_wmi_scan_active = saved_active;
+    if (err) return err;
     if (!r->valid || r->generation != w->scan_reg_generation) return bad(w);
     memset(w->command, 0, sizeof(w->command));
     memset(w->bss, 0, sizeof(w->bss)); w->bss_count = w->bss_dropped = 0;
@@ -1060,13 +1158,14 @@ int peach_wmi_passive_scan(PeachWmi *w)
     w->scan_id = 0xa000 | (sequence ? sequence : 1); w->scan_requestor = 0xa001;
     p32(p + 4, w->scan_id); p32(p + 8, w->scan_requestor);
     p32(p + 16, 1); p32(p + 20, 0x7b); /* low priority, channel/start/completion/failures */
-    /* Passive dwell in ms. A beacon comes every 102.4 ms: 220 has room for two, so that one lost does not hide a network
-     * (120 had room for one, issue #32). 35 channels are under 8 s, of the 15 the firmware is given below. */
+    /* Passive dwell 220 ms covers two 102.4 ms beacon intervals (issue #32).
+     * Always keep passive scan (WCN7880 firmware hangs on pre-assoc probe TX in PeachWmi). */
+    (void)active;
     const unsigned dwell = 220;
     p32(p + 24, dwell); p32(p + 28, dwell);
     p32(p + 48, 25); p32(p + 52, 15000);
-    p32(p + 60, 0x21 | (w->scan_id == 0xa001 ? 0x10 : 0));
-    /* PASSIVE + FILTER_PROBE_REQ; request channel counters on the first scan. */
+    p32(p + 60, 0x21 | 0x10);
+    /* PASSIVE + FILTER_PROBE_REQ + CHAN_STAT_EVENT (record per-channel RF counters every scan) */
     p32(p + 68, w->channel_count);
     p32(p + 72, 1); /* broadcast BSSID, as in ath12k_wmi_start_scan_init */
     p += 172; tlv(p, TAG_U32, w->channel_count * 4); p += 4;
@@ -1079,9 +1178,9 @@ int peach_wmi_passive_scan(PeachWmi *w)
         tlv(p, empty_tags[i], 0);
     w->scan_active = 1; w->scan_sent = w->scan_started = w->scan_done = 0;
     w->scan_reason = 0xff; w->scan_event = 0;
-    int err = send_command(w, 0x3001, (size_t)(p - w->command));
+    err = send_command(w, 0x3001, (size_t)(p - w->command));
     if (!err) w->scan_sent = 1;
-    end = w->htc->ops.now_us(w->htc->ops.context) + 20000000;
+    uint64_t end = w->htc->ops.now_us(w->htc->ops.context) + 20000000;
     while (!err && !w->scan_finished) {
         err = progress(w);
         if (!err && (!r->valid || r->generation != w->scan_reg_generation)) err = bad(w);
@@ -1096,6 +1195,22 @@ int peach_wmi_passive_scan(PeachWmi *w)
     }
     report(w, "WMI passive scan actual BSS/dropped", w->bss_count, w->bss_dropped);
     return 0;
+}
+int peach_wmi_passive_scan(PeachWmi *w)
+{
+    if (!w || w->phase != 2 || !w->ready || !w->radio.valid || w->radio.phy >= 3 ||
+        w->scan_active || w->vdev_stop_sent || (w->vdev_start_sent && !w->vdev_up_sent))
+        return PeachMhiInvalid;
+    if (w->error) return w->error;
+    PeachWmiRegDomain *r = &w->regulatory[w->radio.phy];
+    uint64_t end = w->htc->ops.now_us(w->htc->ops.context) + 10000000;
+    while (!r->valid) {
+        WTRY(w, progress(w));
+        if (r->status) return bad(w);
+        if (w->htc->ops.now_us(w->htc->ops.context) >= end) return w->error = PeachMhiTimeout;
+        if (!r->valid) w->htc->ops.sleep_us(w->htc->ops.context, 1000);
+    }
+    return run_scan(w, peach_wmi_scan_active != 0);
 }
 int peach_wmi_passive_scan_target(PeachWmi *w, const unsigned char *ssid, unsigned bytes,
                                    const unsigned char *bssid)
@@ -1179,7 +1294,7 @@ int peach_wmi_request_peer_stats(PeachWmi *w, const unsigned char mac[6])
     p32(w->command + 8, 1); /* WMI_REQUEST_PEER_STAT = 0x1 (Android asks 0x1a10f; 2 = AP stats: empty answer) */
     w->peer_stats_asked++;
     peer_mac(w->command + 16, mac);
-    p32(w->command + 24, w->radio.pdev);
+    p32(w->command + 24, w->vdev_pdev ? w->vdev_pdev : w->radio.pdev);
     tlv(w->command + 28, TAG_ARRAY, 0);
     tlv(w->command + 32, TAG_U32, 0);
     tlv(w->command + 36, 19, 0);
@@ -1283,6 +1398,23 @@ int peach_wmi_wide_allowed(const PeachWmi *w, unsigned center)
             (r->rules[i].bandwidth_power & 0xffff) >= 80) return 1;
     return 0;
 }
+int peach_wmi_wide160_allowed(const PeachWmi *w, unsigned center)
+{
+    const PeachWmiRegDomain *r = &w->regulatory[w->radio.phy];
+    if (!r->valid || center < 5080 || center < w->radio.low_5g || center > w->radio.high_5g) return 0;
+    unsigned lo = center - 80, hi = center + 80;
+    unsigned has_lo = 0, has_hi = 0;
+    for (unsigned i = r->count_2g; i < r->count_2g + r->count_5g; i++) {
+        unsigned rlo = r->rules[i].frequencies & 0xffff;
+        unsigned rhi = r->rules[i].frequencies >> 16;
+        unsigned rbw = r->rules[i].bandwidth_power & 0xffff;
+        if (lo >= rlo && hi <= rhi && rbw >= 160) return 1;
+        /* Allow contiguous 160 MHz across adjacent 80 MHz sub-bands (e.g. UNII-1 5150-5250 + UNII-2A 5250-5350 for ch 50). */
+        if (lo >= rlo && center <= rhi && rbw >= 80) has_lo = 1;
+        if (center >= rlo && hi <= rhi && rbw >= 80) has_hi = 1;
+    }
+    return has_lo && has_hi;
+}
 int peach_wmi_vdev_start(PeachWmi *w, unsigned bss_index, unsigned pmf)
 {
     if (!w || !w->ready || !w->vdev_sent || w->scan_active || !w->scan_done ||
@@ -1323,9 +1455,14 @@ int peach_wmi_vdev_start(PeachWmi *w, unsigned bss_index, unsigned pmf)
     if (w->vdev_ht && !(c->flags & 4)) mode = c->frequency < 2500 ? 5 : 4;
     /* (HakiOS 2026-12-06) HE20: MODE_11AX_HE20_2G 21 / MODE_11AX_HE20 16 */
     if (w->vdev_ht && w->vdev_he && !(c->flags & 4)) mode = c->frequency < 2500 ? 21 : 16;
-    /* (HakiOS) 80 MHz: MODE_11AX_HE80 18 / MODE_11AC_VHT80 10, and where that channel's middle is */
+    /* (HakiOS) 80/160 MHz: MODE_11AX_HE80 18 / MODE_11AC_VHT80 10 / MODE_11AX_HE160 20 / MODE_11AC_VHT160 15 */
     if (w->vdev_center && w->vdev_ht && c->frequency > 4900) {
-        mode = w->vdev_he ? 18 : 10; p32(p + 8, w->vdev_center);
+        if (w->vdev_bw == 160) {
+            mode = w->vdev_he ? 20 : 15;
+        } else {
+            mode = w->vdev_he ? 18 : 10;
+        }
+        p32(p + 8, w->vdev_center);
     }
     p32(p + 16, mode | ((c->flags & 2) ? 1u << 10 : 0));
     p32(p + 20, c->power << 8 | c->power << 16);
@@ -1505,11 +1642,12 @@ int peach_wmi_peer_assoc(PeachWmi *w, const PeachHtt *h, const PeachWmiAssociati
         p32(p + 144, 1);
         p32(p + 148, (uint32_t)a->he_mac[4] | (uint32_t)a->he_mac[5] << 8);
     }
-    /* (HakiOS) VHT and 80 MHz, as ath12k: flags VHT, 40 and 80 MHz, SPATIAL_MUX for 2 streams, LDPC when the AP has it; the AP's
-     * capabilities 56; rate_caps + CW40; phymode HE80 18 / VHT80 10. A-MPDU: the longer of HT's and VHT's */
+    /* (HakiOS) VHT and 80/160 MHz, as ath12k: flags VHT, 40/80[/160] MHz, SPATIAL_MUX for 2 streams, LDPC when the AP has it;
+     * the AP's capabilities 56; rate_caps + CW40; phymode HE160 20 / HE80 18 / VHT160 15 / VHT80 10. */
     unsigned vht = ht && a->vht && w->vdev_center && w->vdev_frequency > 4900;
+    unsigned use_160 = vht && w->vdev_bw == 160 && (!he || a->he_160);
     if (vht) {
-        uint32_t flags = u32(p + 24) | 0x02000000u | 0x2000u | 0x04000000u;
+        uint32_t flags = u32(p + 24) | 0x02000000u | 0x2000u | 0x04000000u | (use_160 ? 0x40000000u : 0u);
         unsigned mpdu = (1u << (13 + ((a->vht_caps >> 23) & 7))) - 1;
         if (a->vht_caps & 0x10) flags |= 0x10000u;
         if (a->vht_nss == 2) flags |= 0x200000u;
@@ -1517,7 +1655,10 @@ int peach_wmi_peer_assoc(PeachWmi *w, const PeachHtt *h, const PeachWmiAssociati
         p32(p + 56, a->vht_caps);
         if (mpdu > a->ht_max_mpdu) p32(p + 40, mpdu);
         if (a->vht_nss > u32(p + 52)) p32(p + 52, a->vht_nss);
-        mode = he ? 18 : 10;
+        mode = use_160 ? (he ? 20 : 15) : (he ? 18 : 10);
+        if (he && use_160) {
+            p32(p + 144, 2);
+        }
     }
     p32(p + 60, mode); p32(p + 72, a->rate_count);
     p32(p + 172, a->protected_network ? 11 : 1); /* RSNA_PSK / OPEN */
@@ -1533,9 +1674,16 @@ int peach_wmi_peer_assoc(PeachWmi *w, const PeachHtt *h, const PeachWmiAssociati
     if (vht) { p32(p + 8, a->vht_tx_mcs | 1u << 24); p32(p + 16, a->vht_rx_mcs); }
     p += 24;
     if (he) {
-        /* (HakiOS 2026-12-06) the HE rate set (tag 0x285: RX map, TX map), as Android's first array after VHT */
-        tlv(p, TAG_ARRAY, 12); tlv(p + 4, 0x285, 8); p32(p + 8, a->he_rx_mcs); p32(p + 12, a->he_tx_mcs);
-        p += 16;
+        /* (HakiOS 2026-12-06) the HE rate set (tag 0x285: RX map, TX map): 1 entry for <=80 MHz, 2 entries when 160 MHz */
+        if (use_160) {
+            tlv(p, TAG_ARRAY, 24);
+            tlv(p + 4, 0x285, 8); p32(p + 8, a->he_rx_mcs); p32(p + 12, a->he_tx_mcs);
+            tlv(p + 16, 0x285, 8); p32(p + 20, a->he_rx_mcs_160); p32(p + 24, a->he_tx_mcs_160);
+            p += 28;
+        } else {
+            tlv(p, TAG_ARRAY, 12); tlv(p + 4, 0x285, 8); p32(p + 8, a->he_rx_mcs); p32(p + 12, a->he_tx_mcs);
+            p += 16;
+        }
         for (unsigned i = 0; i < 4; i++, p += 4) tlv(p, TAG_ARRAY, 0);
     } else for (unsigned i = 0; i < 5; i++, p += 4) tlv(p, TAG_ARRAY, 0);
     report(w, "WMI native peer assoc bytes/rates", (uint32_t)(p - w->command), a->rate_count);

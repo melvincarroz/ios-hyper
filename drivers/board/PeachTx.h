@@ -6,8 +6,9 @@
 /* (HakiOS 2026-12-08 txq2) 64 -> 256: a fast.com upload had all 64 in flight and 1607 frames refused in 10 s. A power of
  * two (completions find the slot as cookie & (N - 1)); cookie = generation << PEACH_TX_SLOT_BITS | slot, 20 bits. */
 /* (12-08 wcd1) 256 -> 512: uploads still had all 256 in flight at times (todo: "Upload TX still fills 256"). */
-#define PEACH_TX_BUFFERS 512u
-#define PEACH_TX_SLOT_BITS 9u
+/* (12-26) 512 -> 1024: match 2048 TCL SRNG and eliminate tx_full stalls during 160 MHz / high-rate bursts. */
+#define PEACH_TX_BUFFERS 1024u
+#define PEACH_TX_SLOT_BITS 10u
 #define PEACH_TX_BUFFER_BYTES 2048u
 #define PEACH_TX_DMA_BYTES (PEACH_TX_BUFFERS * PEACH_TX_BUFFER_BYTES)
 typedef struct {

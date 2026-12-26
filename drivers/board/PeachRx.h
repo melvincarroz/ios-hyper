@@ -3,7 +3,7 @@
 #define PEACH_RX_H
 #include "PeachSrng.h"
 
-#define PEACH_RX_BUFFERS 256u
+#define PEACH_RX_BUFFERS 1024u
 #define PEACH_RX_BUFFERS_MAX 16384u /* (HakiOS) with AirDrop's second MAC: the vendor driver's refill ring */
 #define PEACH_RX_BUFFER_BYTES 4096u
 #define PEACH_RX_LINKS 1023u

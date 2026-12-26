@@ -468,7 +468,7 @@ int peach_rx_poll(PeachRx *r, PeachReceive receive, void *ctx)
     static const unsigned kinds[] = {PeachSrngReoRx, PeachSrngReoException,
                                      PeachSrngRxException, PeachSrngWbmCompletion};
     for (unsigned ring = 0; ring < sizeof(kinds) / sizeof(kinds[0]); ring++) {
-        for (unsigned budget = 0; budget < 256; budget++) {   /* (12-08 txq2) 64 -> 256: every busy poll hit 64 */
+        for (unsigned budget = 0; budget < 512; budget++) {   /* (12-26) 256 -> 512 for 160 MHz HE BA-256 bursts */
             uint32_t d[8];
             int err = peach_srng_pop(&r->rings[kinds[ring]], d, sizeof(d));
             if (err == PeachSrngEmpty) break;

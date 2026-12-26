@@ -179,8 +179,8 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			if (!power_on && was_joined) {
 				hakios_apple80211_event(HAKIOS_STA_LINK, 0);
 			}
-			hakios_apple80211_event(HAKIOS_STA_POWER, error == 0 ? power_on : !power_on);
 			lck_mtx_lock(&sta_lock);
+			bool superseded = asked_power;
 			if (error != 0 && !asked_power) {
 				/*
 				 * (sta_on was set when the power was asked for: the change did not happen, and what is said of the power --
@@ -194,6 +194,10 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 				asked_join_by_darwin = false;
 			}
 			lck_mtx_unlock(&sta_lock);
+			/* Do not emit a stale POWER_CHANGED(0) if a newer toggle (e.g. off->on) is already queued. */
+			if (!superseded) {
+				hakios_apple80211_event(HAKIOS_STA_POWER, error == 0 ? power_on : !power_on);
+			}
 		} else if (leave) {
 			ops->leave();
 			hakios_apple80211_event(HAKIOS_STA_LINK, 0);

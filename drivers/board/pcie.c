@@ -955,6 +955,37 @@ hakios_pcie_chip_supplies_on(void)
 	return false;
 }
 
+static const struct supply pk_antenna_ldo = { "bt antenna (pmr735d_l6)", "L6K_E1", 1700, 1800, true };
+static bool pk_antldo_on;
+
+bool
+hakios_pcie_antldo_get(void)
+{
+	return pk_antldo_on;
+}
+
+bool
+hakios_pcie_antldo_set(bool on)
+{
+	if (on) {
+		if (!supply_on(&pk_antenna_ldo)) {
+			return false;
+		}
+		pk_antldo_on = true;
+		return true;
+	}
+	uint32_t base = rpmh_address(pk_antenna_ldo.name);
+	if (base == 0) {
+		return false;
+	}
+	uint32_t addr = base + VRM_ENABLE, zero = 0;
+	if (!rpmh_write(&addr, &zero, 1)) {
+		return false;
+	}
+	pk_antldo_on = false;
+	return true;
+}
+
 static bool
 step_radio_on(void)
 {
@@ -1058,9 +1089,8 @@ step_radio_on(void)
 		PE_parse_boot_argn("pcie_antldo", &ant, sizeof(ant));
 		PE_parse_boot_argn("pcie_rails", &rails, sizeof(rails));
 		if (ant != 0) {
-			static const struct supply antenna_ldo = { "bt antenna (pmr735d_l6)", "L6K_E1", 1700, 1800, true };
-
-			aspm_say("pcie: rails: antenna LDO L6K at 1700 mV: %s\n", supply_on(&antenna_ldo) ? "voted" : "FAILED");
+			pk_antldo_on = supply_on(&pk_antenna_ldo);
+			aspm_say("pcie: rails: antenna LDO L6K at 1700 mV: %s\n", pk_antldo_on ? "voted" : "FAILED");
 		}
 		aspm_say("pcie: rails: %u voted (pcie_rails=%u: S7F %s, SMPS mode %s), antenna LDO %s\n",
 		    (unsigned)(sizeof(supplies) / sizeof(supplies[0])), rails, rails ? "1224 mV" : "1328 mV",

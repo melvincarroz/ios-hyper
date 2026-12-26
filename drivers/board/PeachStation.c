@@ -242,16 +242,20 @@ static const unsigned char *find_ext(const unsigned char *p, size_t n, unsigned 
     return NULL;
 }
 static unsigned he_our_mcs(void) { return peach_station_nss >= 2 ? 0xfffau : 0xfffeu; }
-static unsigned he_element(unsigned char *out, unsigned wide)
+static unsigned he_element(unsigned char *out, unsigned wide, unsigned is160)
 {
-    memset(out, 0, 24);
-    out[0] = 255; out[1] = 22; out[2] = 35;
+    unsigned len = is160 ? 28u : 24u;
+    memset(out, 0, len);
+    out[0] = 255; out[1] = (unsigned char)(len - 2u); out[2] = 35;
     out[3 + 1] = 2u << 2;              /* MAC B10-11: trigger frame MAC padding 16 us */
-    if (wide) out[9 + 0] = 0x04;       /* PHY B2: 40 and 80 MHz in 5 GHz */
+    if (wide) out[9 + 0] = is160 ? (0x04 | 0x08) : 0x04; /* PHY B2: 40/80 MHz, B3: 160 MHz in 5 GHz */
     out[9 + 1] = 0x20 | 0x40;          /* PHY B13 LDPC, B14 1x HE-LTF 0.8 us GI */
     out[9 + 9] = 2u << 6;              /* PHY B78-79: nominal packet padding 16 us */
     p16(out + 20, he_our_mcs()); p16(out + 22, he_our_mcs());
-    return 24;
+    if (is160) {
+        p16(out + 24, he_our_mcs()); p16(out + 26, he_our_mcs());
+    }
+    return len;
 }
 static unsigned he_mcs_meet(unsigned theirs, unsigned ours)
 {
@@ -273,6 +277,12 @@ static void he_negotiate(PeachWmiAssociation *a, const unsigned char *he, const 
     a->he_rx_mcs = he_mcs_meet(p16_get(he + 20), he_our_mcs());
     a->he_tx_mcs = he_mcs_meet(p16_get(he + 22), he_our_mcs());
     a->he_nss = ((a->he_rx_mcs >> 2) & 3) != 3 && ((a->he_tx_mcs >> 2) & 3) != 3 ? 2 : 1;
+    a->he_160 = 0; a->he_rx_mcs_160 = 0xffffu; a->he_tx_mcs_160 = 0xffffu;
+    if ((phy[0] & 0x08) && 28u <= len) {
+        a->he_rx_mcs_160 = he_mcs_meet(p16_get(he + 24), he_our_mcs());
+        a->he_tx_mcs_160 = he_mcs_meet(p16_get(he + 26), he_our_mcs());
+        a->he_160 = (a->he_rx_mcs_160 & 3) != 3 && (a->he_tx_mcs_160 & 3) != 3;
+    }
     a->he_ops = op && op[1] >= 1 + 4 ? (unsigned)op[3] | (unsigned)op[4] << 8 | (unsigned)op[5] << 16 |
         (unsigned)op[6] << 24 : 0;
     a->ppet_present = 0; memset(a->ppet, 0, sizeof(a->ppet));
@@ -296,26 +306,31 @@ static void he_negotiate(PeachWmiAssociation *a, const unsigned char *he, const 
     a->he = 1;
 }
 /*
- * (HakiOS) VHT (Wi-Fi 5) and 80 MHz, 5 GHz only. An AP there answers HE only to a station that has VHT as well. Ours: LDPC, short GI
- * at 80 MHz, A-MPDU up to 256 KiB (a window of 64), MCS 0-9 for as many streams as HT. No beamforming, STBC or 160 MHz.
+ * (HakiOS) VHT (Wi-Fi 5) and 80/160 MHz, 5 GHz only. An AP there answers HE only to a station that has VHT as well.
+ * Ours: LDPC, short GI at 80 MHz (and 160 MHz when negotiated), A-MPDU up to 256 KiB (window 64), MCS 0-9.
  */
 unsigned peach_station_wide_enable = 1;
-enum { VHT_OURS = 0x10 | 0x20 | 5u << 23 };
+unsigned peach_station_max_bw = 160;
+enum { VHT_OURS = 0x10 | 0x20 | 5u << 23, VHT_160 = (1u << 2) | (1u << 6) };
 static unsigned vht_our_mcs(void) { return peach_station_nss >= 2 ? 0xfffau : 0xfffeu; }
-static unsigned vht_element(unsigned char *out)
+static unsigned vht_element(unsigned char *out, unsigned is160)
 {
+    unsigned caps = VHT_OURS | (is160 ? VHT_160 : 0u);
     memset(out, 0, 14);
     out[0] = 191; out[1] = 12;
-    p16(out + 2, VHT_OURS & 0xffff); p16(out + 4, VHT_OURS >> 16);
+    p16(out + 2, caps & 0xffff); p16(out + 4, caps >> 16);
     p16(out + 6, vht_our_mcs()); p16(out + 10, vht_our_mcs());
     return 14;
 }
-/* the middle (MHz) of the AP's 80 MHz channel, 0 when it has none that we may use: 36-48, 52-64, 100-112, ... 149-161 */
-static unsigned wide_center(const PeachWmi *w, const PeachWmiBss *b)
+static int valid_delta_80(int d) { int a = d < 0 ? -d : d; return a == 10 || a == 30; }
+static int valid_delta_160(int d) { int a = d < 0 ? -d : d; return a == 10 || a == 30 || a == 50 || a == 70; }
+/* the middle (MHz) of the AP's 80 or 160 MHz channel, 0 when it has none that we may use */
+static unsigned wide_channel(const PeachWmi *w, const PeachWmiBss *b, unsigned *out_bw)
 {
     const unsigned char *ht = find_element(b->ies, b->ie_bytes, 45, 26), *op = find_element(b->ies, b->ie_bytes, 61, 22),
         *vht = find_element(b->ies, b->ie_bytes, 191, 12), *vop = find_element(b->ies, b->ie_bytes, 192, 5);
-    unsigned channel, first, center;
+    unsigned channel, first, center, max_bw;
+    *out_bw = 0;
     if (!peach_station_wide_enable || !ht || !op || !vht || !vop || b->frequency < 5180 || b->frequency > 5885 ||
         b->frequency % 5) return 0;
     channel = (b->frequency - 5000) / 5;
@@ -323,10 +338,51 @@ static unsigned wide_center(const PeachWmi *w, const PeachWmiBss *b)
     if ((channel - first) % 4) return 0;
     center = first + (channel - first) / 16 * 16 + 6;
     if (!(ht[2] & 2) || op[2] != channel || !(op[3] & 3) || !(op[3] & 4)) return 0;   /* 40 MHz, and in use */
-    if (vop[2] != 1 || vop[3] != center) return 0;  /* 80 MHz (or 160 around it: the second middle says so) */
     if ((p16_get(vht + 6) & 3) == 3) return 0;
-    center = 5000 + center * 5;
-    return peach_wmi_wide_allowed(w, center) ? center : 0;
+    max_bw = __atomic_load_n(&peach_station_max_bw, __ATOMIC_ACQUIRE);
+
+    /* Detect 160 MHz: modern Wi-Fi 6/7 (vop[2]==1 && ccfs0==center && |ccfs1-center|==8) or legacy VHT (vop[2]==2). */
+    unsigned c160 = 0;
+    if (vop[2] == 1 && vop[3] == center && (vop[4] == 50 || vop[4] == 114)) {
+        int diff = (int)vop[4] - (int)center;
+        if (diff == 8 || diff == -8) c160 = 5000u + (unsigned)vop[4] * 5u;
+    } else if (vop[2] == 2 && (vop[3] == 50 || vop[3] == 114)) {
+        int diff = (int)vop[3] - (int)center;
+        if (diff == 8 || diff == -8) c160 = 5000u + (unsigned)vop[3] * 5u;
+    }
+    /* Fallback: Wi-Fi 6/7 APs may advertise 160 MHz in HE Operation (ext 36) VHT Operation Info sub-field. */
+    if (!c160) {
+        const unsigned char *heop = find_ext(b->ies, b->ie_bytes, 36, 9);
+        if (heop && (heop[4] & 0x40)) {
+            unsigned hw = heop[9], hc0 = heop[10], hc1 = heop[11];
+            if (hw == 1 && hc0 == center && (hc1 == 50 || hc1 == 114)) {
+                int diff = (int)hc1 - (int)center;
+                if (diff == 8 || diff == -8) c160 = 5000u + hc1 * 5u;
+            } else if (hw == 2 && (hc0 == 50 || hc0 == 114)) {
+                int diff = (int)hc0 - (int)center;
+                if (diff == 8 || diff == -8) c160 = 5000u + hc0 * 5u;
+            }
+        }
+    }
+    if (c160 && valid_delta_160((int)c160 - (int)b->frequency)) {
+        if (max_bw >= 160 && peach_wmi_wide160_allowed(w, c160)) {
+            *out_bw = 160;
+            return c160;
+        }
+        /* Clamp cleanly down to the primary 80 MHz half when max_bw < 160 or regulatory forbids 160 MHz. */
+        unsigned c80 = (b->frequency < c160) ? (c160 - 40u) : (c160 + 40u);
+        if (valid_delta_80((int)c80 - (int)b->frequency) && peach_wmi_wide_allowed(w, c80)) {
+            *out_bw = 80;
+            return c80;
+        }
+    }
+    if (vop[2] != 1 || vop[3] != center) return 0;
+    center = 5000u + center * 5u;
+    if (peach_wmi_wide_allowed(w, center)) {
+        *out_bw = 80;
+        return center;
+    }
+    return 0;
 }
 static void vht_negotiate(PeachWmiAssociation *a, const unsigned char *ap)
 {
@@ -371,8 +427,8 @@ static int associate(PeachStation *s, const PeachWmiBss *b)
     memcpy(s->frame + off, s->rsn, s->rsn_bytes); off += s->rsn_bytes;
     unsigned qos = wmm_parameters(b->ies, b->ie_bytes);
     if (ap_ht && qos) off += ht_element(s->frame + off, s->wmi->vdev_center);
-    if (ap_ht && qos && s->wmi->vdev_center) off += vht_element(s->frame + off);
-    if (ap_ht && qos && s->wmi->vdev_he) off += he_element(s->frame + off, s->wmi->vdev_center);
+    if (ap_ht && qos && s->wmi->vdev_center) off += vht_element(s->frame + off, s->wmi->vdev_bw == 160);
+    if (ap_ht && qos && s->wmi->vdev_he) off += he_element(s->frame + off, s->wmi->vdev_center, s->wmi->vdev_bw == 160);
     if (qos) {
         static const unsigned char info[] = {221,7,0,0x50,0xf2,2,0,1,0};
         memcpy(s->frame + off, info, sizeof(info)); off += sizeof(info);
@@ -445,7 +501,8 @@ int peach_station_associate(PeachStation *s, unsigned bss_index, unsigned securi
         s->wmi->vdev_streams = s->wmi->vdev_ht && peach_station_nss >= 2 && ht && ht[6] ? 2 : 1;
         /* (HakiOS 2026-12-06) HE20 when HT is on and the AP's beacon has HE capabilities */
         s->wmi->vdev_he = s->wmi->vdev_ht && peach_station_he_enable && find_ext(b->ies, b->ie_bytes, 35, 21);
-        s->wmi->vdev_center = s->wmi->vdev_ht ? wide_center(s->wmi, b) : 0;
+        s->wmi->vdev_bw = 0;
+        s->wmi->vdev_center = s->wmi->vdev_ht ? wide_channel(s->wmi, b, &s->wmi->vdev_bw) : 0;
     }
     STRY(s, peach_wmi_vdev_start(s->wmi, bss_index, 0));
     /* Vendor initializes both default data and non-QoS queues. No BA. */
