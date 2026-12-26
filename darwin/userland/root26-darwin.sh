@@ -761,6 +761,7 @@ cat >> "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libstdc++.6.dylib ShadowTrackerExtra
 /hakios/lib/libhakios-motion.dylib Compass Maps Measure GenshinImpact ShadowTrackerExtra
 /hakios/lib/libhakios-assistantd.dylib assistantd
+/hakios/lib/libhakios-powerlog.dylib PerfPowerServices PerfPowerServicesExtended powerlogHelperd
 /hakios/lib/libhakios-sirittsd.dylib sirittsd
 /hakios/lib/libhakios-screentime.dylib ScreenTimeAgent UsageTrackingAgent
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard
@@ -941,6 +942,26 @@ with open(sys.argv[2], 'wb') as f:
 AVRCPPY
 	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.BTServer.avrcp.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 	echo "  Bluetooth AVRCP: com.apple.BTServer.avrcp registered via jbsetup job"
+fi
+# PerfPowerServices: enabled by default together with libhakios-powerlog.dylib, which curates
+# PLOperator/PLCoreOperator to battery/usage-only operators with a 10s/85%x3 CPU watchdog.
+# Requires boot-arg exec_deny= (empty) so XNU allows PerfPowerServices to exec.
+# Set ENABLE_POWERLOG=0 to disable.
+if [ "${ENABLE_POWERLOG:-1}" = "1" ] && [ -f "$S/rootfs/System/Library/LaunchDaemons/com.apple.PerfPowerServices.plist" ]; then
+	python3 - "$S/rootfs/System/Library/LaunchDaemons/com.apple.PerfPowerServices.plist" "$T/LaunchDaemons/com.apple.PerfPowerServices.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], 'rb') as f:
+    job = plistlib.load(f)
+if isinstance(job.get('MachServices'), dict):
+    job['MachServices'] = {name: True for name in job['MachServices']}
+job.pop('LaunchEvents', None)
+job.pop('_PanicOnCrash', None)
+job['ThrottleInterval'] = 20
+with open(sys.argv[2], 'wb') as f:
+    plistlib.dump(job, f)
+PY
+	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.PerfPowerServices.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+	echo "  Powerlog: com.apple.PerfPowerServices registered via jbsetup job (with libhakios-powerlog.dylib)"
 fi
 # Runtime Settings > Apps fix & ScreenTime fallback (works without reflashing the read-only DSU system volume):
 # com.apple.managedappdistributiond hangs at startup and blocks InstalledApps.settings'

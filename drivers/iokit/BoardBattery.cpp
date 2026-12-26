@@ -46,6 +46,7 @@ struct hakios_battery_state {
 	int32_t usb_type;
 	int32_t usb_voltage_uv, usb_current_ua;
 	int32_t minutes_to_empty, minutes_to_full;      /* -1 not known or not what is happening, -2 not to be said */
+	int32_t soh_pct;                                /* 0 when not known, 1..100 from fuel gauge StateOfHealth */
 };
 
 extern "C" void HakiosBatteryReport(const void * state, unsigned size);
@@ -145,6 +146,16 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 	}
 	if (b->full_uah > 0) {
 		number("AppleRawMaxCapacity", b->full_uah / 1000);
+	}
+	if (b->soh_pct > 0 && b->soh_pct <= 100) {
+		number("StateOfHealth", b->soh_pct);
+		if (b->design_uah > 0) {
+			long long nominal_mah = ((long long) (b->design_uah / 1000) * b->soh_pct + 50) / 100;
+			number("NominalChargeCapacity", nominal_mah);
+		} else if (b->full_uah > 0) {
+			number("NominalChargeCapacity", b->full_uah / 1000);
+		}
+	} else if (b->full_uah > 0) {
 		number("NominalChargeCapacity", b->full_uah / 1000);
 	}
 	if (b->design_uah > 0) {

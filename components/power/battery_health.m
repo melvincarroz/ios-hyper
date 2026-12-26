@@ -157,6 +157,9 @@ rw_bh_read_live_metrics(rw_bh_metrics_t *m)
                     rw_bh_read_cf_int(props, CFSTR("DesignCapacity"), &val, &got);
                     if (got && val > 0) m->design_mah = (int32_t)val;
                     got = false;
+                    rw_bh_read_cf_int(props, CFSTR("StateOfHealth"), &val, &got);
+                    if (got && val >= 1 && val <= 100) m->soh_pct = (int32_t)val;
+                    got = false;
                     rw_bh_read_cf_int(props, CFSTR("CycleCount"), &val, &got);
                     if (got && val >= 0) m->cycle_count = (uint32_t)val;
                     got = false;
@@ -419,14 +422,28 @@ rw_bh_info_known_svc(id self, SEL _cmd, int st)
 }
 
 static bool
-rw_bh_powerlog_absent(void)
+rw_bh_service_reachable(const char *service_name)
 {
     mach_port_t port = MACH_PORT_NULL;
-    kern_return_t kr = bootstrap_look_up(bootstrap_port, "com.apple.powerlogHelperd.XPCService", &port);
+    kern_return_t kr = bootstrap_look_up(bootstrap_port, service_name, &port);
     if (port != MACH_PORT_NULL) {
         mach_port_deallocate(mach_task_self(), port);
+        return kr == KERN_SUCCESS;
     }
-    return kr != KERN_SUCCESS || port == MACH_PORT_NULL;
+    return false;
+}
+
+static bool
+rw_bh_powerlog_absent(void)
+{
+    /* iOS 27 advertises com.apple.powerlogHelperd.XPCService.xpc and
+     * com.apple.powerlog.plxpclogger.xpc; also keep the legacy name. */
+    if (rw_bh_service_reachable("com.apple.powerlogHelperd.XPCService.xpc") ||
+        rw_bh_service_reachable("com.apple.powerlog.plxpclogger.xpc") ||
+        rw_bh_service_reachable("com.apple.powerlogHelperd.XPCService")) {
+        return false;
+    }
+    return true;
 }
 
 static NSDictionary *

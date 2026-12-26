@@ -175,8 +175,12 @@ step_boot() {
 	8) cores="cpus=8" storage=" ufs_native=1 c8=12 ufs_ah8=5000" ;;
 	*) die "CORES=${CORES}: 7 or 8" ;;
 	esac
+	local power_arg=""
+	if [ "${ENABLE_POWERLOG:-1}" = "1" ] && [[ " ${BOOT_ARGS_EXTRA:-} " != *" exec_deny="* ]]; then
+		power_arg=" exec_deny="
+	fi
 	local line="loader_return_after=0 sb_delay=8 $cores torch=3 cam=5 island=2868 buttons=1 identity=$SEED"
-	line="$line ufs=2 ufs_write=1$storage untethered=1 spk_gain=20 m2v_appdump=0 modem_dsds=1 modem_dual_5g_sa=1 ${BOOT_ARGS_EXTRA:-}"
+	line="$line ufs=2 ufs_write=1$storage untethered=1 spk_gain=20 m2v_appdump=0 modem_dsds=1 modem_dual_5g_sa=1$power_arg ${BOOT_ARGS_EXTRA:-}"
 	[ ${#line} -le 500 ] || die "the boot line is ${#line} characters: the loader refuses more than ~525"
 	python3 "$REPO/tools/ios-hyper/mkbase.py" --mu "$MU" --fd "$B/SILICIUM_UEFI.fd" --dtb "$PHONE/uefi/popsicle.dtb" \
 		--payload "$B/payload.bin" -o "$B/base.img"

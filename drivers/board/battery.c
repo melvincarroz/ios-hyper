@@ -384,7 +384,7 @@ battery_poll(void)
  * the values that Android shows, from where Android takes them. They are kept here for the sysctls
  * and passed on to the power source that Darwin reads (iokit/Kernel/BoardBattery.cpp).
  */
-static int battery_design_uah, battery_cycles;  /* (and battery_full_uah, above) */
+static int battery_design_uah, battery_cycles, battery_soh_pct;  /* (and battery_full_uah, above) */
 
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_full_uah, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_full_uah, 0, "the battery's full charge as the fuel gauge has learnt it, in uAh (0 if unknown)");
@@ -392,6 +392,8 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, battery_design_uah, CTLFLAG_RD | CTLFLAG_LOCK
     &battery_design_uah, 0, "the battery's charge as designed, in uAh (0 if unknown)");
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_cycles, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_cycles, 0, "the battery's charge cycles (0 if unknown)");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_soh, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_soh_pct, 0, "the battery's state of health from the fuel gauge, 1..100 percent (0 if unknown)");
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_from_dsp, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_source_dsp, 0, "1 when the values come from the audio DSP's battery manager");
 
@@ -427,6 +429,9 @@ hakios_battery_report(const struct hakios_battery_state *b)
 	}
 	if (b->cycles > 0) {
 		battery_cycles = b->cycles;
+	}
+	if (b->soh_pct > 0 && b->soh_pct <= 100) {
+		battery_soh_pct = b->soh_pct;
 	}
 	back = !battery_source_dsp && battery_dsp_gave_way;
 	battery_dsp_gave_way = false;

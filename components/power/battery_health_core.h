@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define RW_BH_DEFAULT_DESIGN_MAH  7050u
+#define RW_BH_DEFAULT_DESIGN_MAH  7500u
 #define RW_BH_MIN_PCT             50u
 #define RW_BH_MAX_PCT             100u
 
@@ -17,7 +17,8 @@ typedef struct {
     int32_t  current_capacity_pct;  /* 0..100 */
     int32_t  raw_current_mah;       /* AppleRawCurrentCapacity */
     int32_t  full_mah;              /* NominalChargeCapacity or AppleRawMaxCapacity */
-    int32_t  design_mah;            /* DesignCapacity (fallback 7050 mAh on NX789J) */
+    int32_t  design_mah;            /* DesignCapacity (fallback 7500 mAh on popsicle) */
+    int32_t  soh_pct;               /* StateOfHealth from fuel gauge (1..100, 0 if unknown) */
     uint32_t cycle_count;           /* CycleCount */
     int32_t  temp_hundredths_c;     /* IOPMPowerSource Temperature (0.01 C) */
     int32_t  batt_mv;               /* Voltage (mV) */
@@ -259,6 +260,12 @@ rw_bh_build_summary(const rw_bh_metrics_t *m, rw_bh_summary_t *out)
     }
     out->max_capacity_pct = rw_bh_compute_health_pct(
         m->full_mah, m->design_mah, &out->effective_full_mah, &out->effective_design_mah);
+    if (m->soh_pct >= 1 && m->soh_pct <= 100) {
+        uint32_t pct = (uint32_t)m->soh_pct;
+        if (pct < RW_BH_MIN_PCT) pct = RW_BH_MIN_PCT;
+        if (pct > RW_BH_MAX_PCT) pct = RW_BH_MAX_PCT;
+        out->max_capacity_pct = pct;
+    }
     out->cycle_count = (m->cycle_count <= 20000u) ? m->cycle_count : 0u;
     out->is_service_recommended = (out->max_capacity_pct < 80u);
     out->pmic_readonly_ok = (m->pmic_writes == 0u);

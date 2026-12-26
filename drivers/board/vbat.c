@@ -54,6 +54,8 @@ static vm_offset_t vbat_tlmm;
 #define BQ27_REG_FCC            0x12
 #define BQ27_REG_CC             0x2a
 #define BQ27_REG_RSOC           0x2c
+#define BQ27_REG_SOH            0x2e    /* TI bq27z561 StateOfHealth (low byte: 0..100%) */
+#define BQ27_REG_DC             0x3c    /* TI bq27z561 DesignCapacity (mAh) */
 
 /* External charge pump / OVP on i2c@a94000 (shared gpio52/53 with bq27z561) */
 #define SC8585_ADDR             0x6e    /* driven by sc8581.ko in HyperOS */
@@ -859,7 +861,7 @@ hakios_chg_dump_fault(const char *why)
 static bool
 bq27z561_read_state(uint16_t *rsoc, uint16_t *volt_mv, int16_t *curr_ma,
     uint16_t *temp_dk, uint16_t *rm_mah, uint16_t *fcc_mah, uint16_t *cycles,
-    const char **fail_why);
+    uint16_t *soh_pct, uint16_t *dc_mah, const char **fail_why);
 
 bool
 hakios_bq_live(int *vbat_mv, int *ibat_ma, int *temp_c)
@@ -868,7 +870,7 @@ hakios_bq_live(int *vbat_mv, int *ibat_ma, int *temp_c)
 	int16_t ma = 0;
 	const char *why = NULL;
 
-	if (!bq27z561_read_state(&rsoc, &mv, &ma, &tdk, &rm, &fcc, &cyc, &why)) {
+	if (!bq27z561_read_state(&rsoc, &mv, &ma, &tdk, &rm, &fcc, &cyc, NULL, NULL, &why)) {
 		return false;
 	}
 	if (mv < 2500 || mv > 5000 || tdk < 2200 || tdk > 3600) {
@@ -1024,10 +1026,10 @@ hakios_cp_read_adc(uint16_t raw_out[7], uint8_t *r0b_out, uint8_t *r11_out)
 static bool
 bq27z561_read_state(uint16_t *rsoc, uint16_t *volt_mv, int16_t *curr_ma,
     uint16_t *temp_dk, uint16_t *rm_mah, uint16_t *fcc_mah, uint16_t *cycles,
-    const char **fail_why)
+    uint16_t *soh_pct, uint16_t *dc_mah, const char **fail_why)
 {
 	struct i2c_gpio bus = { .sda = BQ27Z561_SDA, .scl = BQ27Z561_SCL };
-	uint16_t raw_curr = 0;
+	uint16_t raw_curr = 0, raw_soh = 0, raw_dc = 0;
 
 	*fail_why = "bus";
 	lck_mtx_lock(&a94000_lock);
@@ -1051,10 +1053,27 @@ bq27z561_read_state(uint16_t *rsoc, uint16_t *volt_mv, int16_t *curr_ma,
 	*rm_mah = 0;
 	*fcc_mah = 0;
 	*cycles = 0;
+	if (soh_pct != NULL) {
+		*soh_pct = 0;
+	}
+	if (dc_mah != NULL) {
+		*dc_mah = 0;
+	}
 	(void)i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_TEMP, temp_dk);
 	(void)i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_RM, rm_mah);
 	(void)i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_FCC, fcc_mah);
 	(void)i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_CC, cycles);
+	if (soh_pct != NULL && i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_SOH, &raw_soh)) {
+		uint16_t pct = (uint16_t)(raw_soh & 0xffu);
+		if (pct >= 1u && pct <= 100u) {
+			*soh_pct = pct;
+		}
+	}
+	if (dc_mah != NULL && i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_DC, &raw_dc)) {
+		if (raw_dc >= 2000u && raw_dc <= 15000u) {
+			*dc_mah = raw_dc;
+		}
+	}
 	i2c_gpio_give_back(&bus);
 	lck_mtx_unlock(&a94000_lock);
 
@@ -1088,6 +1107,7 @@ vbat_look(struct vbat_looks *v, unsigned tick)
 	struct hakios_battery_state s;
 	static bool bq_warned, bq_ever_ok;
 	uint16_t bq_rsoc = 0, bq_volt = 0, bq_temp = 0, bq_rm = 0, bq_fcc = 0, bq_cyc = 0;
+	uint16_t bq_soh = 0, bq_dc = 0;
 	int16_t bq_curr = 0;
 	const char *bq_fail = NULL;
 
@@ -1096,7 +1116,8 @@ vbat_look(struct vbat_looks *v, unsigned tick)
 	}
 	plug_watch_round(&v->watch, cable);
 
-	if (bq27z561_read_state(&bq_rsoc, &bq_volt, &bq_curr, &bq_temp, &bq_rm, &bq_fcc, &bq_cyc, &bq_fail)) {
+	if (bq27z561_read_state(&bq_rsoc, &bq_volt, &bq_curr, &bq_temp, &bq_rm, &bq_fcc, &bq_cyc,
+	    &bq_soh, &bq_dc, &bq_fail)) {
 		bool temp_ok = (bq_temp > 2000 && bq_temp < 4000);
 		int temp_h = temp_ok ? ((int32_t)bq_temp * 10 - 27315) : 2500;
 		bool recovered = bq_warned;
@@ -1129,14 +1150,15 @@ vbat_look(struct vbat_looks *v, unsigned tick)
 		s.status = !ext ? 2 : bq_rsoc >= 100 ? 4 : charging ? 1 : 3;
 		s.charge_uah = (int32_t)bq_rm * 1000;
 		s.full_uah = (int32_t)bq_fcc * 1000;
-		s.design_uah = BQ27Z561_DESIGN_UAH;
+		s.design_uah = (bq_dc >= 2000 && bq_dc <= 15000) ? (int32_t)bq_dc * 1000 : BQ27Z561_DESIGN_UAH;
 		s.cycles = (int32_t)bq_cyc;
+		s.soh_pct = (bq_soh >= 1 && bq_soh <= 100) ? (int32_t)bq_soh : 0;
 		hakios_battery_report(&s);
 		if (recovered || tick < 3 || tick % 15 == 0 || changed) {
-			say("vbat: bq27z561: soc=%u%% v=%u mV i=%d mA t=%d.%02d C rm=%u/%u mAh cyc=%u cable=%s%s st=%d\n",
+			say("vbat: bq27z561: soc=%u%% v=%u mV i=%d mA t=%d.%02d C rm=%u/%u mAh dc=%u soh=%u%% cyc=%u cable=%s%s st=%d\n",
 			    bq_rsoc, bq_volt, bq_curr,
 			    temp_h / 100, (temp_h < 0 ? -temp_h : temp_h) % 100,
-			    bq_rm, bq_fcc, bq_cyc,
+			    bq_rm, bq_fcc, bq_dc, bq_soh, bq_cyc,
 			    cable > 0 ? "in" : cable == 0 ? "out" : "unknown",
 			    wls_chg ? "(wls?)" : "", s.status);
 		}

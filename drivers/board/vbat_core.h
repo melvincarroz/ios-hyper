@@ -36,14 +36,14 @@
 #define VBAT_CHARGE_LOOKS       2       /* looks in a row that say charging (or not) before it is believed */
 #define VBAT_CHARGE_STEP_TENTHS 1       /* how far what is shown goes up at a look while charging (every 10 s: 0.6 % a minute) */
 
-/* charge from voltage, tenths of a percent: a lithium-ion polymer cell of 4.45 V full (the device tree's max_vbat 4455 mV) */
+/* charge from voltage, tenths of a percent: popsicle's 4.5 V LiCoO2 cell (4495 mV max, 4148 mV = 75 % in HyperOS) */
 static inline int
 vbat_tenths_at(int mv)
 {
 	static const int16_t curve[][2] = {
-		{ 4400, 100 }, { 4330, 95 }, { 4260, 90 }, { 4190, 85 }, { 4120, 80 }, { 4060, 75 }, { 4000, 70 },
-		{ 3950, 65 }, { 3900, 60 }, { 3860, 55 }, { 3820, 50 }, { 3795, 45 }, { 3775, 40 }, { 3755, 35 },
-		{ 3735, 30 }, { 3715, 25 }, { 3695, 20 }, { 3665, 15 }, { 3625, 10 }, { 3575, 5 }, { 3400, 0 },
+		{ 4460, 100 }, { 4395, 95 }, { 4330, 90 }, { 4265, 85 }, { 4205, 80 }, { 4148, 75 }, { 4090, 70 },
+		{ 4035, 65 }, { 3985, 60 }, { 3935, 55 }, { 3890, 50 }, { 3850, 45 }, { 3815, 40 }, { 3785, 35 },
+		{ 3755, 30 }, { 3725, 25 }, { 3695, 20 }, { 3665, 15 }, { 3625, 10 }, { 3575, 5 }, { 3400, 0 },
 	};
 
 	if (mv >= curve[0][0]) {

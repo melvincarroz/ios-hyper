@@ -58,6 +58,7 @@ struct hakios_hid_record {
 #ifdef KERNEL
 /* For drivers; not from interrupt context. */
 void hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
+void hakios_touch_inject_stamped(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, uint64_t time_mach);
 void hakios_drivers_init(void);         /* every driver started, in order: bsd_init() calls it (bsd/dev/board/drivers.c) */
 void hakios_input_init(void);          /* /dev/hakios-touch */
 void hakios_hid_init(void);            /* /dev/hakios-hid */
@@ -114,6 +115,7 @@ struct hakios_battery_state {
 	 * writes them: what a source leaves here is not looked at.
 	 */
 	int32_t minutes_to_empty, minutes_to_full;
+	int32_t soh_pct;                /* 0 when not known, 1..100 from fuel gauge StateOfHealth */
 };
 void hakios_battery_report(const struct hakios_battery_state *state);
 void hakios_vbat_init(void);           /* boot-arg vbat=1: popsicle's battery level from its voltage (bsd/dev/board/vbat.c) */
