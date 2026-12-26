@@ -116,7 +116,7 @@ hakios_pl_config_parse(hakios_pl_config_t *cfg, const char *text)
 	}
 }
 
-/* 阻断依赖 Apple 私有 SMC/IOReport/Baseband/Thermal 等缺失硬件接口的算子，防止死循环拉满 CPU */
+/* operators that need Apple's own hardware (SMC, IOReport, baseband, thermal), which is missing here: they loop and fill a core */
 static inline bool
 hakios_pl_is_default_denied(const char *cls_name)
 {
@@ -163,7 +163,7 @@ hakios_pl_is_default_denied(const char *cls_name)
 	return false;
 }
 
-/* 仅放行电池曲线、充电事件、亮灭屏、应用前景耗电统计与 XPC 查询必需的核心算子 */
+/* only what the battery graph, charging, screen on/off, use by app and the XPC queries need */
 static inline bool
 hakios_pl_is_default_allowed(const char *cls_name)
 {
@@ -220,7 +220,7 @@ hakios_pl_op_allowed(const char *cls_name, const hakios_pl_config_t *cfg)
 	if (hakios_pl_is_default_allowed(cls_name)) {
 		return true;
 	}
-	/* 默认严格白名单：未列出的未知算子一律拦截，避免盲目轮询缺失设备 */
+	/* an operator not named above is not let through: it might poll a device that is missing */
 	return false;
 }
 
@@ -244,7 +244,7 @@ hakios_pl_watchdog_init(hakios_pl_watchdog_t *wd)
 }
 
 /*
- * 若进程在连续 3 个监控窗口（默认 10s×3 = 30s）内 CPU 占用率均 >= 85%，返回 true 触发自救退出。
+ * True once the process used 85 % of a core or more in 3 windows in a row (10 s each): it should exit.
  */
 static inline bool
 hakios_pl_watchdog_step(hakios_pl_watchdog_t *wd, uint64_t wall_ms, uint64_t cpu_us,
@@ -272,7 +272,7 @@ hakios_pl_watchdog_step(hakios_pl_watchdog_t *wd, uint64_t wall_ms, uint64_t cpu
 	if (dwall < 1000ULL) {
 		return false;
 	}
-	uint64_t trip_us = dwall * 850ULL; /* 85% CPU 阈值 */
+	uint64_t trip_us = dwall * 850ULL; /* 85 % of a core */
 	if (dcpu >= trip_us) {
 		wd->hot_streak++;
 		if (wd->hot_streak >= HAKIOS_PL_WATCHDOG_STREAK) {

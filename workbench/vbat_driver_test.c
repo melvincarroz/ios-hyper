@@ -235,10 +235,10 @@ the_arithmetic(void)
 {
 	struct vbat_charge c = { .charging = -1 };
 
-	CHECK(vbat_tenths_at(4400) == 1000 && vbat_tenths_at(4500) == 1000 && vbat_tenths_at(3400) == 0 &&
+	CHECK(vbat_tenths_at(4460) == 1000 && vbat_tenths_at(4500) == 1000 && vbat_tenths_at(3400) == 0 &&
 	    vbat_tenths_at(3000) == 0, "the ends of the curve");
-	CHECK(vbat_tenths_at(3820) == 500 && vbat_tenths_at(3840) == 525, "a point of it and between two: %d, %d",
-	    vbat_tenths_at(3820), vbat_tenths_at(3840));
+	CHECK(vbat_tenths_at(3890) == 500 && vbat_tenths_at(3908) == 520, "a point of it and between two: %d, %d",
+	    vbat_tenths_at(3890), vbat_tenths_at(3908));
 	for (int mv = 3300, before = -1; mv <= 4500; mv++) {
 		CHECK(vbat_tenths_at(mv) >= before, "the curve never goes down: %d mV", mv);
 		before = vbat_tenths_at(mv);

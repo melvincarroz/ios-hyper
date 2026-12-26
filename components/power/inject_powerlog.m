@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /*
- * libhakios-powerlog.dylib: 在 PerfPowerServices / powerlogHelperd 中实施三层防卡顿保护：
- *   1. Hook PLCoreOperator / PLOperator 并中和黑名单子类，仅允许电池用量与核心存储算子运行；
- *   2. 后台 CPU 看门狗（10s 窗口 >=85% 连续 3 次自动 _exit(0) 并落盘诊断日志）；
- *   3. 支持 /private/var/hakios/powerlog_ops.conf 热配置与 /var/jb/.powerlog_disabled 一键关闭。
+ * libhakios-powerlog.dylib: keeps PerfPowerServices / powerlogHelperd from filling a core:
+ *   1. only the operators for battery use and storage run (PLCoreOperator / PLOperator hooked);
+ *   2. a watchdog ends it after 3 windows of 10 s at 85 % or more, and it stays off until the next start;
+ *   3. /private/var/hakios/powerlog_ops.conf changes the list, /var/jb/.powerlog_disabled turns the service off.
  */
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -26,6 +27,7 @@
 #include "powerlog_core.h"
 
 #define HAKIOS_PL_DISABLE_FLAG "/var/jb/.powerlog_disabled"
+#define HAKIOS_PL_TRIPPED      "/private/var/tmp/hakios_powerlog_tripped"
 #define HAKIOS_PL_CONF_PATH    "/private/var/hakios/powerlog_ops.conf"
 #define HAKIOS_PL_OPS_LOG      "/private/var/tmp/hakios_powerlog_ops.log"
 #define HAKIOS_PL_TRIP_LOG     "/private/var/tmp/hakios_powerlog_trip.log"
@@ -495,6 +497,8 @@ hakios_pl_on_image_added(const struct mach_header *hdr, intptr_t slide)
 	hakios_pl_try_install_hooks();
 }
 
+static void hakios_pl_note_trip(void);
+
 static void
 hakios_pl_start_watchdog(void)
 {
@@ -523,10 +527,52 @@ hakios_pl_start_watchdog(void)
 			    (unsigned long long)g_pl_allow_hits, (unsigned long long)g_pl_deny_hits,
 			    g_pl_last_op);
 			hakios_pl_append_log(HAKIOS_PL_TRIP_LOG, line);
+			hakios_pl_note_trip();
 			_exit(0);
 		}
 	});
 	dispatch_resume(g_pl_wd_timer);
+}
+
+/* this start of the phone, as the kernel names it */
+static bool
+hakios_pl_boot_session(char out[64])
+{
+	size_t size = 64;
+
+	memset(out, 0, 64);
+	return sysctlbyname("kern.bootsessionuuid", out, &size, NULL, 0) == 0 && out[0] != 0;
+}
+
+/* the watchdog stopped the service: launchd starts it again, so what stays is a note with this start's name in it */
+static void
+hakios_pl_note_trip(void)
+{
+	char boot[64];
+	int fd;
+
+	if (!hakios_pl_boot_session(boot)) {
+		return;
+	}
+	fd = open(HAKIOS_PL_TRIPPED, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+	if (fd >= 0) {
+		(void)write(fd, boot, strlen(boot));
+		close(fd);
+	}
+}
+
+static bool
+hakios_pl_tripped_this_boot(void)
+{
+	char boot[64], noted[64] = { 0 };
+	int fd = open(HAKIOS_PL_TRIPPED, O_RDONLY | O_NOFOLLOW);
+
+	if (fd < 0) {
+		return false;
+	}
+	(void)read(fd, noted, sizeof(noted) - 1);
+	close(fd);
+	return hakios_pl_boot_session(boot) && strcmp(boot, noted) == 0;
 }
 
 __attribute__((constructor))
@@ -537,8 +583,9 @@ hakios_powerlog_init(void)
 	if (!hakios_pl_is_target_process(prog)) {
 		return;
 	}
-	if (access(HAKIOS_PL_DISABLE_FLAG, F_OK) == 0) {
-		return;
+	/* off means the service does not run: without the hooks it keeps a core at 100 % */
+	if (access(HAKIOS_PL_DISABLE_FLAG, F_OK) == 0 || hakios_pl_tripped_this_boot()) {
+		_exit(0);
 	}
 	hakios_pl_load_config();
 	if (hakios_pl_should_log()) {
