@@ -2253,8 +2253,8 @@ wifi_connection_request(void)
 		if (!err) {
 			err = peach_station_associate(&wifi_station, selected, j->security);
 		}
-		pk_note("band: joined on pdev %u, %d; 80 MHz around %u (0: 20 MHz), VHT %u caps %#x, %u streams, HE %u", wifi_wmi.vdev_pdev,
-		    err, wifi_wmi.vdev_center, wifi_station.association.vht, wifi_station.association.vht_caps,
+		pk_note("band: joined on pdev %u, %d; %u MHz around %u, VHT %u caps %#x, %u streams, HE %u", wifi_wmi.vdev_pdev,
+		    err, wifi_wmi.vdev_bw ? wifi_wmi.vdev_bw : 20u, wifi_wmi.vdev_center, wifi_station.association.vht, wifi_station.association.vht_caps,
 		    wifi_station.association.vht_nss, wifi_station.association.he);
 		pk_note("association: %d (station phase %u, on-air status %u, HT %u: caps %#x, %u MCS, %u streams (vdev %u), "
 		    "density %u, A-MPDU %u; HE %u (vdev %u), %u streams)", err,
