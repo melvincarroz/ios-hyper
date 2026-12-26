@@ -181,6 +181,7 @@ tags yet, so the current work is one section.
 - Family icon on the App Store account page matches the others
 - App Store download circle moves from the start
 - Wi-Fi: networks with an odd announcement are no longer left out of the list (a possible fix for 5 GHz at 160 MHz, #32)
+- Battery usage in Settings, and battery health from the battery's own chip; the first usage can take about 20 minutes to show (by jiuyan660, #37)
 - Wi-Fi: 160 MHz channels, 5 GHz channels 36 to 64, 5 GHz first when both bands share one name, less polling when idle (by jiuyan660, #36)
 - AirPods and Bluetooth headsets control playback: play, pause, next and previous song (by lakemonth, #35)
 
