@@ -1140,6 +1140,23 @@ send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
 }
 
 /*
+ * The side button pressed and let go, to wake the display. The release comes 40 ms after the press: SpringBoard sorts
+ * the two by their time, and with the same time in both the release could come first, after which the side button did
+ * nothing any more.
+ */
+static void
+press_lock_button(IOHIDServiceClientRef buttons, uint64_t time)
+{
+	struct hakios_touch press = { .time = time, .type = HAKIOS_BUTTON_DOWN, .finger = HAKIOS_BUTTON_LOCK };
+
+	send_button(buttons, &press);
+	usleep(40000);
+	press.time = mach_absolute_time();
+	press.type = HAKIOS_BUTTON_UP;
+	send_button(buttons, &press);
+}
+
+/*
  * The ring/silent switch. The iPhone this Darwin takes the phone for (the iPhone 11) has one, and backboardd keeps
  * what it last said: its BKButtonHIDEventProcessor takes a keyboard event of the telephony page (0x0b), usage 0x2e --
  * down: ring ("tone1"), up: silent -- and before any such event (none comes on this phone; there is no built-in
@@ -1486,11 +1503,7 @@ input_thread(__unused void *arg)
 			 * The display is off and a tap is to wake it. The lock button is what wakes it here:
 			 * press it for the finger, and keep the rest of this touch to ourselves.
 			 */
-			struct hakios_touch press = { .time = t.time, .type = HAKIOS_BUTTON_DOWN, .finger = HAKIOS_BUTTON_LOCK };
-
-			send_button(buttons, &press);
-			press.type = HAKIOS_BUTTON_UP;
-			send_button(buttons, &press);
+			press_lock_button(buttons, t.time);
 			waking |= 1u << (t.finger & 31);
 		} else if (waking & (1u << (t.finger & 31))) {
 			if (t.type == HAKIOS_TOUCH_UP) {

@@ -94,13 +94,7 @@ hub_raise_to_wake(uint32_t *seen)
 		say("hakios: hub: raise to wake #%d: not woken (panel %d, proximity %d)\n", now, power, prox);
 		return;
 	}
-	{
-		struct hakios_touch press = { .time = mach_absolute_time(), .type = HAKIOS_BUTTON_DOWN, .finger = HAKIOS_BUTTON_LOCK };
-
-		send_button(hub_buttons, &press);
-		press.type = HAKIOS_BUTTON_UP;
-		send_button(hub_buttons, &press);
-	}
+	press_lock_button(hub_buttons, mach_absolute_time());
 	say("hakios: hub: raise to wake #%d: the display woken\n", now);
 }
 
