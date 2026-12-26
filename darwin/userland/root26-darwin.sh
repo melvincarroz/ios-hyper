@@ -693,6 +693,8 @@ echo "/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences"
 # Settings > General > iPhone Storage: disabled locally (2026-12-22) because spaceattributiond's full
 # fts_open walk of 120k+ nodes in /private/var starves ramfs's global rm_lock and causes 10s+ I/O stalls.
 # echo "/hakios/lib/libhakios-storage.dylib spaceattributiond" >> $T/etc/inject.conf
+# meanwhile the helper sleeps: without the page it exited at once and launchd started it again every 10 s (components/storage/space_idle.m)
+echo "/hakios/lib/libhakios-spaceidle.dylib spaceattributiond" >> $T/etc/inject.conf
 # (2026-12-01) software H.264/HEVC for VideoToolbox (FFmpeg, components/video/src/videodec.c) where video is decoded
 # (2026-12-21) + replayd: the H.264 encoder screen recordings are written with (vtparavirt.c, openh264)
 # (2026-12-26) + cameracaptured: Camera's videos, by the same encoder
