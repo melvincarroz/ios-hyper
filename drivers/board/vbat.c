@@ -61,11 +61,14 @@ static vm_offset_t vbat_tlmm;
 #define SC8585_ADDR             0x6e    /* driven by sc8581.ko in HyperOS */
 #define SC8581_REG_BAT_OVP      0x01    /* bit 7: DIS (0=en); [4:0]: (mV - 4450) / 25 (0x08 = 4650 mV) */
 #define SC8581_REG_VUSB_OVP     0x03    /* bit 7: VUSB_OVP_DIS (0=enabled); [3:0]: 0x0f=6.5V, 0x03=14.0V */
-#define SC8581_VUSB_OVP_14V     0x03    /* matches popsicle-hyperos.dtb usb-ovp-threshold[1]=14000 mV */
+#define SC8581_VUSB_OVP_14V     0x03    /* sc8585 (chip_id=4): (14000 - 11000)/1000 = 0x03 */
+#define SC8581_VUSB_OVP_22V     0x0b    /* sc8585 (chip_id=4): (22000 - 11000)/1000 = 0x0b for 4:1 20V PPS */
 #define SC8581_REG_VBUS_OVP     0x05    /* sc8585 [5:2]: VBUS_OVP (4:1:15000+n*800, 2:1:7500+n*400 mV), [1:0]: OUT_OVP */
 #define SC8581_VBUS_OVP_2TO1    0x2e    /* sc8585 2:1: 11.9V VBUS_OVP (0x0b<<2=0x2c) | 5.0V OUT_OVP (0x02) */
-#define SC8581_REG_BUS_OCP      0x06    /* bit 7: DIS (0=en); [4:0]: (mA - 2500) / 250 (0x0c = 5500 mA) */
-#define SC8581_BUS_OCP_2TO1     0x0c    /* Stage B: 5.5A OCP for 4.8A 2:1 PPS (up from 4.5A) */
+#define SC8581_VBUS_OVP_4TO1    0x26    /* sc8585 4:1: 22.2V VBUS_OVP (0x09<<2=0x24) | 5.0V OUT_OVP (0x02) */
+#define SC8581_REG_BUS_OCP      0x06    /* sc8585 (chip_id=4) bit7=DIS, [4:0]=(mA-2100)/150 (sc8581.ko 0x2808) */
+#define SC8581_BUS_OCP_2TO1     0x16    /* sc8585 2:1: 5400 mA (old 0x0c was only 3900 mA!) */
+#define SC8581_BUS_OCP_4TO1     0x12    /* sc8585 4:1: 4800 mA for 3.8-4.0A 20V PPS */
 #define SC8581_REG_CTRL         0x0b    /* bit 3: OVPGATE, bit 4: WPCGATE, bit 5: ACDRV_MANUAL, bit 7: CHG_EN */
 #define SC8581_REG_MODE         0x0e    /* bit 7: WD, bit 3: REG_RST (self-clearing), [2:0]: 0=4:1 1=2:1 2=1:1 */
 #define SC8581_REG_OVPGATE_STS  0x0f    /* bit 7: actual OVPGATE status */
@@ -85,7 +88,7 @@ static vm_offset_t vbat_tlmm;
 #define NU1671_REG_INT_HI       0x0021
 #define NU1671_REG_RX_STS       0x002f  /* 3 = normal in nuvolta_1671_interrupt_work */
 #define NU1671_REG_RX_PWR_MODE  0x232a
-#define NU1671_REG_VOUT_SETTED  0x2330
+#define NU1671_REG_VOUT_SETTED  0x2330  /* signed int8 CEP (Control Error Packet) checked by set_vout */
 #define NU1671_REG_PWROFF_ERR   0x2350  /* 16-byte shadow block (0x2350..0x235f) */
 #define NU1671_REG_VOUT_LO      0x2354
 #define NU1671_REG_IOUT_LO      0x2356
@@ -707,11 +710,11 @@ chg_probe_nu1671_snap(const char *why, char *out, size_t out_cap)
 	unsigned uiout = (unsigned)(iout[0] | ((unsigned)iout[1] << 8));
 	unsigned uvrect = (unsigned)(vrect[0] | ((unsigned)vrect[1] << 8));
 	unsigned utemp = (unsigned)(temp[0] | ((unsigned)temp[1] << 8));
-	say("vbat: nu1671@34 (%s): 16-bit OK mode=%#x vout=%u(%d) iout=%u(%d) vrect=%u(%d) temp=%u(%d) fc=%#x(%d) ta=%#x(%d) tx=%u(%d) int=%#x/%#x(%d/%d) r2f=%#x(%d) vs=%#x(%d) e50=%02x%02x%02x%02x(%d)\n",
+	say("vbat: nu1671@34 (%s): 16-bit OK mode=%#x vout=%u(%d) iout=%u(%d) vrect=%u(%d) temp=%u(%d) fc=%#x(%d) ta=%#x(%d) tx=%u(%d) int=%#x/%#x(%d/%d) r2f=%#x(%d) cep=%d(%#x/%d) e50=%02x%02x%02x%02x(%d)\n",
 	    why ? why : "boot", mode,
 	    uvout, ok_vout, uiout, ok_iout, uvrect, ok_vrect, utemp, ok_temp,
 	    fc_sts, ok_fc, tx_ad, ok_ta, tx_max, ok_tx,
-	    int_lo, int_hi, ok_i0, ok_i1, rx_sts, ok_rs, vset, ok_vs,
+	    int_lo, int_hi, ok_i0, ok_i1, rx_sts, ok_rs, (int)(int8_t)vset, vset, ok_vs,
 	    err4[0], err4[1], err4[2], err4[3], ok_e4);
 	if (out != NULL && out_cap > 0) {
 		snprintf(out, out_cap, "m=%x vo=%u io=%u vr=%u t=%u fc=%x ta=%x i=%02x%02x r2f=%x e=%02x%02x%02x%02x",
@@ -793,6 +796,90 @@ hakios_wls_clear_int(char *out, size_t out_cap)
 		snprintf(out, out_cap, "c=%02x%02x>%02x%02x r=%x>%x fc=%x vo=%u io=%u",
 		    i0_b, i1_b, i0_a, i1_a, rs_b, rs_a, fc_a, uvo, uio);
 	}
+	return ok;
+}
+
+bool
+hakios_wls_get_live(int *mode_out, int *vout_mv, int *iout_ma, int *vrect_mv, int *temp_c, int *cep_out)
+{
+	struct i2c_gpio bus = { .sda = NU1671_SDA, .scl = NU1671_SCL };
+	uint8_t mode = 0, cep = 0;
+	uint8_t vo[2] = { 0 }, io[2] = { 0 }, vr[2] = { 0 }, tp[2] = { 0 };
+
+	if (vbat_tlmm == 0) {
+		return false;
+	}
+	if (!i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_RX_PWR_MODE, &mode, 1)) {
+		return false;
+	}
+	spin_us(80);
+	bool ok_vo = i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_VOUT_LO, vo, 2);
+	spin_us(80);
+	bool ok_io = i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_IOUT_LO, io, 2);
+	spin_us(80);
+	bool ok_vr = i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_VRECT_LO, vr, 2);
+	spin_us(80);
+	bool ok_tp = i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_TEMP_LO, tp, 2);
+	spin_us(80);
+	bool ok_cp = i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_VOUT_SETTED, &cep, 1);
+	if (!ok_vo || !ok_io || !ok_vr || !ok_tp || !ok_cp) {
+		return false;
+	}
+	if (mode_out != NULL) *mode_out = (int)mode;
+	if (vout_mv != NULL) *vout_mv = (int)(vo[0] | ((unsigned)vo[1] << 8));
+	if (iout_ma != NULL) *iout_ma = (int)(io[0] | ((unsigned)io[1] << 8));
+	if (vrect_mv != NULL) *vrect_mv = (int)(vr[0] | ((unsigned)vr[1] << 8));
+	if (temp_c != NULL) *temp_c = (int)(tp[0] | ((unsigned)tp[1] << 8));
+	if (cep_out != NULL) *cep_out = (int)(int8_t)cep;
+	return true;
+}
+
+/*
+ * Standard Qi EPP VOUT command sequence verified from nuvolta_1671.ko
+ * (nuvolta_1671_set_vout -> rx1671_write(dev, val, reg)):
+ *   0x0000 = 0x31, 0x0001 = 0x02, 0x0002 = mv & 0xff, 0x0003 = mv >> 8, 0x0060 = 0x04
+ * Safety gates: RX mode == 1, |CEP| <= 2, temp < 55 C, clamped strictly to 6000..15000 mV.
+ */
+bool
+hakios_wls_set_vout(uint32_t vout_mv)
+{
+	struct i2c_gpio bus = { .sda = NU1671_SDA, .scl = NU1671_SCL };
+	uint8_t mode = 0, cep_raw = 0, tp[2] = { 0 };
+	bool ok;
+
+	if (vbat_tlmm == 0) {
+		return false;
+	}
+	if (vout_mv < 6000u) {
+		vout_mv = 6000u;
+	} else if (vout_mv > 15000u) {
+		vout_mv = 15000u;
+	}
+	if (!i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_RX_PWR_MODE, &mode, 1) ||
+	    mode != 1) {
+		return false;
+	}
+	if (!i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_VOUT_SETTED, &cep_raw, 1)) {
+		return false;
+	}
+	int cep = (int)(int8_t)cep_raw;
+	if (cep < -2 || cep > 2) {
+		say("vbat: nu1671@34 set_vout(%u) deferred: cep=%d\n", vout_mv, cep);
+		return false;
+	}
+	if (i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_TEMP_LO, tp, 2)) {
+		unsigned t = (unsigned)(tp[0] | ((unsigned)tp[1] << 8));
+		if (t >= 55u) {
+			say("vbat: nu1671@34 set_vout(%u) deferred: temp=%uC\n", vout_mv, t);
+			return false;
+		}
+	}
+	ok = i2c_write_reg16_be_u8(&bus, "nu1671@34", NU1671_ADDR, 0x0000, 0x31) &&
+	    i2c_write_reg16_be_u8(&bus, "nu1671@34", NU1671_ADDR, 0x0001, 0x02) &&
+	    i2c_write_reg16_be_u8(&bus, "nu1671@34", NU1671_ADDR, 0x0002, (uint8_t)(vout_mv & 0xffu)) &&
+	    i2c_write_reg16_be_u8(&bus, "nu1671@34", NU1671_ADDR, 0x0003, (uint8_t)((vout_mv >> 8) & 0xffu)) &&
+	    i2c_write_reg16_be_u8(&bus, "nu1671@34", NU1671_ADDR, 0x0060, 0x04);
+	say("vbat: nu1671@34 set_vout(%u mV) ok=%d cep=%d\n", vout_mv, ok ? 1 : 0, cep);
 	return ok;
 }
 
@@ -900,8 +987,10 @@ hakios_bq_live(int *vbat_mv, int *ibat_ma, int *temp_c)
 	return true;
 }
 
-bool
-hakios_cp_prep_2to1(void)
+static bool sc8585_cp_4to1;
+
+static bool
+hakios_cp_prep_mode(bool mode_4to1)
 {
 	struct i2c_gpio bus = { .sda = BQ27Z561_SDA, .scl = BQ27Z561_SCL };
 	uint8_t r01 = 0, r03 = 0, r05 = 0, r06 = 0, r0b = 0, r0e = 0, r0f = 0, r11 = 0, r15 = 0;
@@ -925,13 +1014,18 @@ hakios_cp_prep_2to1(void)
 	say("vbat: sc8585@6e pre-cp ext 6c=%#x 6d=%#x 70=%#x 7c=%#x r15=%#x r16=%#x\n",
 	    r6c, r6d, r70, r7c, adc_buf[0], adc_buf[1]);
 
-	/* Configure verified 2:1 protection thresholds + ADC_EN, keeping CHG_EN=0 */
+	uint8_t exp_mode = mode_4to1 ? 0x00 : 0x01;
+	uint8_t exp_r03 = mode_4to1 ? SC8581_VUSB_OVP_22V : SC8581_VUSB_OVP_14V;
+	uint8_t exp_r05 = mode_4to1 ? SC8581_VBUS_OVP_4TO1 : SC8581_VBUS_OVP_2TO1;
+	uint8_t exp_r06 = mode_4to1 ? SC8581_BUS_OCP_4TO1 : SC8581_BUS_OCP_2TO1;
+
+	/* Configure verified sc8585 protection thresholds + ADC_EN, keeping CHG_EN=0 */
 	w = a94000_update_bits(SC8585_ADDR, SC8581_REG_MODE, 0x80, 0x00) &&         /* WD off */
-	    a94000_update_bits(SC8585_ADDR, SC8581_REG_MODE, 0x07, 0x01) &&         /* 2:1 fwd mode */
+	    a94000_update_bits(SC8585_ADDR, SC8581_REG_MODE, 0x07, exp_mode) &&     /* 0=4:1, 1=2:1 */
 	    a94000_update_bits(SC8585_ADDR, SC8581_REG_BAT_OVP, 0x9f, 0x08) &&      /* BAT_OVP en, 4650 mV */
-	    a94000_update_bits(SC8585_ADDR, SC8581_REG_VUSB_OVP, 0x8f, SC8581_VUSB_OVP_14V) && /* 14.0V */
-	    a94000_update_bits(SC8585_ADDR, SC8581_REG_VBUS_OVP, 0x3f, SC8581_VBUS_OVP_2TO1) && /* 11.9V/5.0V */
-	    a94000_update_bits(SC8585_ADDR, SC8581_REG_BUS_OCP, 0x9f, SC8581_BUS_OCP_2TO1) && /* BUS_OCP en, 5.5A */
+	    a94000_update_bits(SC8585_ADDR, SC8581_REG_VUSB_OVP, 0x8f, exp_r03) &&  /* 22V (4:1) / 14V (2:1) */
+	    a94000_update_bits(SC8585_ADDR, SC8581_REG_VBUS_OVP, 0x3f, exp_r05) &&  /* 22.2V (4:1) / 11.9V (2:1) */
+	    a94000_update_bits(SC8585_ADDR, SC8581_REG_BUS_OCP, 0x9f, exp_r06) &&   /* 4.8A (4:1) / 5.4A (2:1) */
 	    a94000_update_bits(SC8585_ADDR, SC8581_REG_CTRL, 0x38, 0x38) &&         /* gates on, CHG_EN unchanged (0) */
 	    a94000_update_bits(SC8585_ADDR, SC8581_REG_ADC_CTRL, 0x80, 0x80);       /* ADC_EN=1 */
 	delay_for_interval(20, NSEC_PER_MSEC);
@@ -950,16 +1044,31 @@ hakios_cp_prep_2to1(void)
 
 	bool ok = w &&
 	    ((r01 & 0x9f) == 0x08) &&
-	    ((r03 & 0x8f) == SC8581_VUSB_OVP_14V) &&
-	    ((r05 & 0x3f) == SC8581_VBUS_OVP_2TO1) &&
-	    ((r06 & 0x9f) == SC8581_BUS_OCP_2TO1) &&
+	    ((r03 & 0x8f) == exp_r03) &&
+	    ((r05 & 0x3f) == exp_r05) &&
+	    ((r06 & 0x9f) == exp_r06) &&
 	    ((r0b & 0xb8) == 0x38) &&
-	    ((r0e & 0x87) == 0x01) &&
+	    ((r0e & 0x87) == exp_mode) &&
 	    ((r0f & 0x80) != 0) &&
 	    ((r15 & 0x80) != 0);
-	say("vbat: sc8585@6e prep_2to1=%d r01=%#x r03=%#x r05=%#x r06=%#x r0b=%#x r0e=%#x r0f=%#x r11=%#x r15=%#x\n",
-	    ok, r01, r03, r05, r06, r0b, r0e, r0f, r11, r15);
+	if (ok) {
+		sc8585_cp_4to1 = mode_4to1;
+	}
+	say("vbat: sc8585@6e prep_%s=%d r01=%#x r03=%#x r05=%#x r06=%#x r0b=%#x r0e=%#x r0f=%#x r11=%#x r15=%#x\n",
+	    mode_4to1 ? "4to1" : "2to1", ok, r01, r03, r05, r06, r0b, r0e, r0f, r11, r15);
 	return ok;
+}
+
+bool
+hakios_cp_prep_2to1(void)
+{
+	return hakios_cp_prep_mode(false);
+}
+
+bool
+hakios_cp_prep_4to1(void)
+{
+	return hakios_cp_prep_mode(true);
 }
 
 bool
@@ -980,8 +1089,12 @@ hakios_cp_enable(bool on)
 		(void)i2c_read_regs_bus(&bus, "sc8585@6e", SC8585_ADDR, SC8581_REG_MODE, &r0e, 1);
 		(void)i2c_read_regs_bus(&bus, "sc8585@6e", SC8585_ADDR, SC8581_REG_OVPGATE_STS, &r0f, 1);
 		lck_mtx_unlock(&a94000_lock);
-		if ((r0e & 0x07) != 0x01 || (r03 & 0x8f) != SC8581_VUSB_OVP_14V ||
-		    (r05 & 0x3f) != SC8581_VBUS_OVP_2TO1 || (r06 & 0x9f) != SC8581_BUS_OCP_2TO1 || (r0f & 0x80) == 0) {
+		uint8_t exp_mode = sc8585_cp_4to1 ? 0x00 : 0x01;
+		uint8_t exp_r03 = sc8585_cp_4to1 ? SC8581_VUSB_OVP_22V : SC8581_VUSB_OVP_14V;
+		uint8_t exp_r05 = sc8585_cp_4to1 ? SC8581_VBUS_OVP_4TO1 : SC8581_VBUS_OVP_2TO1;
+		uint8_t exp_r06 = sc8585_cp_4to1 ? SC8581_BUS_OCP_4TO1 : SC8581_BUS_OCP_2TO1;
+		if ((r0e & 0x07) != exp_mode || (r03 & 0x8f) != exp_r03 ||
+		    (r05 & 0x3f) != exp_r05 || (r06 & 0x9f) != exp_r06 || (r0f & 0x80) == 0) {
 			say("vbat: sc8585@6e REFUSE CHG_EN=1 (r03=%#x r05=%#x r06=%#x r0e=%#x r0f=%#x)\n",
 			    r03, r05, r06, r0e, r0f);
 			return false;
@@ -1146,13 +1259,15 @@ vbat_look(struct vbat_looks *v, unsigned tick)
 
 	if (bq27z561_read_state(&bq_rsoc, &bq_volt, &bq_curr, &bq_temp, &bq_rm, &bq_fcc, &bq_cyc,
 	    &bq_soh, &bq_dc, &bq_fail)) {
+		extern bool hakios_soccp_wls_active(void);
+		bool soccp_wls = hakios_soccp_wls_active();
 		bool temp_ok = (bq_temp > 2000 && bq_temp < 4000);
 		int temp_h = temp_ok ? ((int32_t)bq_temp * 10 - 27315) : 2500;
 		bool recovered = bq_warned;
-		/* Handle USB cable, wireless charging (cable==0 && curr > 50 mA), and unknown cable cleanly */
-		bool wls_chg = (cable == 0 && bq_curr > 50);
+		/* Trust active wireless receiver immediately so charging UI pops up in <1s instead of waiting for bq_curr to cross -200 mA. */
+		bool wls_chg = (cable == 0 && (bq_curr > 50 || soccp_wls));
 		bool ext = (cable > 0) || wls_chg || (cable < 0 && bq_curr > 20);
-		int chg_now = ext && (bq_curr > 20) ? 1 : 0;
+		int chg_now = ext && (bq_curr > 20 || (wls_chg && soccp_wls)) ? 1 : 0;
 
 		if (recovered) {
 			bq_warned = false;
@@ -1165,7 +1280,14 @@ vbat_look(struct vbat_looks *v, unsigned tick)
 		bq_live_temp_c = temp_h / 100;
 		lck_mtx_unlock(&chg_state_lock);
 
-		charging = vbat_charge_look(&v->charge, chg_now, ext ? 1 : 0);
+		/* Skip 2-round debounce on confirmed wireless attach so charging UI pops up within ~1 s instead of 5-10 s. */
+		if (wls_chg && chg_now) {
+			v->charge.charging = 1;
+			v->charge.against = 0;
+			charging = 1;
+		} else {
+			charging = vbat_charge_look(&v->charge, chg_now, ext ? 1 : 0);
+		}
 		changed = (cable != v->cable) || (charging != was);
 		memset(&s, 0, sizeof(s));
 		s.size = sizeof(s);
@@ -1268,11 +1390,24 @@ vbat_thread(__unused void *parameter, __unused wait_result_t result)
 		say("vbat: %s: type %#x, subtype %#x; handshake %#x, status %#x\n", "the PMK8850's voltage ADC", is[0], is[1],
 		    adc_byte(ADC_HS), adc_byte(ADC_STATUS1));
 	}
+	bool last_wls = false;
 	for (unsigned tick = 0;; tick++) {
+		extern bool hakios_soccp_wls_active(void);
 		vbat_look(&v, tick);
-		/* until the next look: the cable every CABLE_LOOK_MS, a change looked at at once, and again as the charger starts */
+		last_wls = hakios_soccp_wls_active();
+		/* until the next look: check atomic wireless state every 250 ms, SPMI cable every CABLE_LOOK_MS */
 		for (unsigned waited = 0; waited < VBAT_SECONDS * 1000; waited += CABLE_LOOK_MS) {
-			delay_for_interval(CABLE_LOOK_MS, NSEC_PER_MSEC);
+			bool wls_hit = false;
+			for (unsigned sub = 0; sub < CABLE_LOOK_MS; sub += 250) {
+				delay_for_interval(250, NSEC_PER_MSEC);
+				if (hakios_soccp_wls_active() != last_wls) {
+					wls_hit = true;
+					break;
+				}
+			}
+			if (wls_hit) {
+				break;
+			}
 			if (usbin_channel >= 0 && (plug_watch_look(&v.watch, vbat_cable(), vbat_now_ms()) ||
 			    plug_watch_due(&v.watch, vbat_now_ms()))) {
 				break;

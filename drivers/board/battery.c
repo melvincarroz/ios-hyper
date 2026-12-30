@@ -430,9 +430,21 @@ hakios_battery_report(const struct hakios_battery_state *b)
 	if (b->cycles > 0) {
 		battery_cycles = b->cycles;
 	}
-	if (b->soh_pct > 0 && b->soh_pct <= 100) {
-		battery_soh_pct = b->soh_pct;
+	/* Anchor health to the fuel gauge's learnt full/design capacity (floor, as Apple does):
+	 * 6813/7500 mAh = 90%, so an uncalibrated StateOfHealth=100 cannot mask real ageing. */
+	int cap_soh = 0;
+	if (battery_full_uah > 0 && battery_design_uah > 0) {
+		cap_soh = (int)(((int64_t)battery_full_uah * 100LL) / (int64_t)battery_design_uah);
+		if (cap_soh < 1) { cap_soh = 1; }
+		if (cap_soh > 100) { cap_soh = 100; }
 	}
+	int fg_soh = b->soh_pct;
+	if (fg_soh >= 1 && fg_soh <= 100) {
+		battery_soh_pct = (fg_soh == 100 && cap_soh >= 50 && cap_soh < 100) ? cap_soh : fg_soh;
+	} else if (cap_soh > 0) {
+		battery_soh_pct = cap_soh;
+	}
+	told.soh_pct = battery_soh_pct;
 	back = !battery_source_dsp && battery_dsp_gave_way;
 	battery_dsp_gave_way = false;
 	battery_source_dsp = 1;

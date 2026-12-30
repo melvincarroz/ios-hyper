@@ -155,6 +155,8 @@ reports_so_far(void)
 
 bool hakios_soccp_battery_speaks(void);
 bool hakios_soccp_battery_speaks(void) { return false; }        /* (board/soccp_battery.c: pandora's) */
+bool hakios_soccp_wls_active(void);
+bool hakios_soccp_wls_active(void) { return false; }            /* (board/soccp.c) */
 #include "board/board.c"
 #include "board/vbat.c"
 
