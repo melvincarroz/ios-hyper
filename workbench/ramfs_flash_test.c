@@ -519,7 +519,7 @@ bput(struct buf *b, const char *fmt, ...)
 
 	for (;;) {
 		va_start(ap, fmt);
-		k = vsnprintf(b->p + b->n, b->cap - b->n, fmt, ap);
+		k = vsnprintf(b->p ? b->p + b->n : NULL, b->cap - b->n, fmt, ap);
 		va_end(ap);
 		if ((size_t)k < b->cap - b->n) {
 			b->n += (size_t)k;
