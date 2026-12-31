@@ -2090,24 +2090,18 @@ ramfs_pagein(struct vnop_pagein_args *ap)
 				lck_mtx_unlock(&rm->rm_lock);
 				break;
 			}
-			if (f != NULL && (((uintptr_t)(addr + done)) & PAGE_MASK) == 0 &&
-			    index < node->rn_nslots && node->rn_pages[index] == NULL && RAMFS_BLKS(node)[index] != 0) {
-				while (f->rf_committing) {
-					(void)msleep(&f->rf_committing, &rm->rm_lock, PRIBIO, "ramfs-pi-fc", NULL);
-				}
-				if (cur_off >= node->rn_size) {
-					lck_mtx_unlock(&rm->rm_lock);
-					break;
-				}
-				if (index < node->rn_nslots && node->rn_pages[index] == NULL &&
-				    RAMFS_BLKS(node)[index] != 0) {
-					uint64_t file_pages = (node->rn_size - cur_off + PAGE_MASK) / PAGE_SIZE;
-					uint64_t req_pages = (uint64_t)(size - done) / PAGE_SIZE;
-					uint64_t max_pages = MIN((uint64_t)RF_READ_BATCH, MIN(req_pages, file_pages));
+			/*
+			 * A commit drops rm_lock while draining unlocked readers. With the UPL
+			 * mapped, use the locked single-page path below instead of waiting for
+			 * the commit or adding another reader for it to drain.
+			 */
+			if (f != NULL && !f->rf_committing && ((addr + done) & PAGE_MASK) == 0) {
+				uint64_t file_pages = (node->rn_size - cur_off + PAGE_MASK) / PAGE_SIZE;
+				uint64_t req_pages = (uint64_t)(size - done) / PAGE_SIZE;
+				uint64_t max_pages = MIN((uint64_t)RF_READ_BATCH, MIN(req_pages, file_pages));
 
-					if (max_pages > 0) {
-						run = ramfs_flash_run_len(node, index, max_pages, &first_blk);
-					}
+				if (max_pages > 0) {
+					run = ramfs_flash_run_len(node, index, max_pages, &first_blk);
 				}
 			}
 			if (run > 0) {

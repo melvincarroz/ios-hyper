@@ -35,8 +35,8 @@
  * Mount: mount(2) data "flash=vblk" (QEMU: `mount ramfs flash=vblk /mnt`), or boot-arg var_flash=vblk
  * for the mount on /private/var. One flash mount at a time.
  *
- * Kept simple for now: the mount lock is held during device I/O (reads of blocks, and the whole commit),
- * one 16 KB request a page, and no clean cache.
+ * Batched reads can drop the mount lock. A commit drains those readers before writing
+ * and keeps the mount lock until it has finished with the old blocks.
  */
 
 #include <kern/thread.h>
@@ -178,7 +178,7 @@ struct ramfs_flash {
 	uint64_t    errors;
 	uint64_t    commits;
 	uint32_t    rf_readers;         /* concurrent flash reads holding no rm_lock (under rm_lock) */
-	bool        rf_committing;      /* commit waiting/running: blocks new flash reads (under rm_lock) */
+	bool        rf_committing;      /* commit waiting/running: blocks new unlocked reads (under rm_lock) */
 	bool        stop, stopped;
 	int         chan;
 	/* Clean block read cache (strictly COW-consistent; invalidated before any block write) */

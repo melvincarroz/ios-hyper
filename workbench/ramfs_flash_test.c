@@ -15,6 +15,7 @@
  *            was at a random write (power lost there) mounted again: its tree must be the last commit that was down.
  *   chain    more deltas than RF_MAX_DELTAS: a full commit comes by itself, and the store reads back throughout.
  *   cache    the read cache and read-ahead fit the shared data budget or are left out.
+ *   drain    page in a file while a commit waits for an earlier flash read.
  *   race     ramfs.c's own ramfs_read and ramfs_pagein (cut out of the file into ramfs_reads.inc) in several threads, on a
  *            slow device, while files are written, cut and committed: every page read is one whole version of that page
  *            of that file, no older than the one there when the read began, and the read cache is what the device has.
@@ -183,7 +184,17 @@ unsigned int vm_page_free_count = 1u << 20;
 static int sysctl_handle_int(struct sysctl_oid *o, int *v, int a, struct sysctl_req *r) { (void)o; (void)v; (void)a; (void)r; return 0; }
 static kern_return_t kernel_thread_start(void (*fn)(void *, wait_result_t), void *arg, thread_t *th) { (void)fn; (void)arg; (void)th; return KERN_FAILURE; }
 static void thread_deallocate(thread_t t) { (void)t; }
-static int msleep(void *chan, lck_mtx_t *l, int pri, const char *w, struct timespec *ts) { (void)chan; (void)pri; (void)w; (void)ts; pthread_mutex_unlock(l); usleep(20); pthread_mutex_lock(l); return 0; }
+static lck_mtx_t *held_for_pagein;
+static int
+msleep(void *chan, lck_mtx_t *l, int pri, const char *w, struct timespec *ts)
+{
+	(void)chan; (void)pri; (void)w; (void)ts;
+	assert(l != held_for_pagein);
+	pthread_mutex_unlock(l);
+	usleep(20);
+	pthread_mutex_lock(l);
+	return 0;
+}
 static void wakeup(void *chan) { (void)chan; }
 
 /* the device: memory, every write logged (offset, a copy) so the device as of any write can be made again */
@@ -208,6 +219,9 @@ hakios_vblk_rw(uint64_t off, void *data, size_t len, bool write)
 	if (!write) {
 		static uint32_t turn;
 
+		if (held_for_pagein) {
+			assert(pthread_mutex_trylock(held_for_pagein) == EBUSY);
+		}
 		memcpy(data, dev + off, len);
 		/* (some reads end later than a commit or two: their blocks must not be given away meanwhile) */
 		if (dev_slow && __atomic_add_fetch(&turn, 1, __ATOMIC_RELAXED) % 16 == 0) {
@@ -787,6 +801,46 @@ scenario_cache(void)
 	}
 }
 
+/* A commit has dropped rm_lock to drain a reader. The fault must finish with that reader still out. */
+static void
+scenario_drain(void)
+{
+	int error;
+	struct ramfs_mount *rm;
+	struct ramfs_node *node;
+	uint8_t *mem = aligned_alloc(PAGE_SIZE, 2 * PAGE_SIZE);
+	typeof(*(upl_t)0) upl = { .mem = mem };
+	struct vnop_pagein_args a = { .a_pl = &upl, .a_size = 2 * PAGE_SIZE };
+
+	fresh_device();
+	ramfs_rcache_mb = 0;   /* force the reads through the device */
+	rm = t_mount(&error);
+	CHECK(rm != NULL, "mount (%d)", error);
+	if (!rm) {
+		return;
+	}
+	node = t_create(rm, rm->rm_root, "mapped", VREG, NULL);
+	a.a_vp = node;
+	t_write(node, 0, PAGE_SIZE + 37, 19);
+	CHECK(ramfs_flash_commit(rm, "timer") == 0, "first commit");
+	memset(mem, 0xff, 2 * PAGE_SIZE);
+	rm->rm_flash->rf_readers = 1;
+	rm->rm_flash->rf_committing = true;
+	held_for_pagein = &rm->rm_lock;
+	CHECK(ramfs_pagein(&a) == 0 && upl.committed == 2 * PAGE_SIZE, "pagein during reader drain");
+	held_for_pagein = NULL;
+	CHECK(rm->rm_flash->rf_readers == 1 && rm->rm_flash->rf_committing, "drain still pending");
+	for (unsigned i = 0; i < 2 * PAGE_SIZE; i++) {
+		uint8_t want = i < node->rn_size ? (uint8_t)(19 + i * 2654435761u) : 0;
+
+		CHECK(mem[i] == want, "pagein byte %u", i);
+		if (failures) {
+			break;
+		}
+	}
+	free(mem);
+}
+
 /* every block the read cache has is what the device has there */
 static void
 check_cache(struct ramfs_mount *rm, const char *when)
@@ -1211,7 +1265,7 @@ int
 main(int argc, char **argv)
 {
 	if (argc < 2) {
-		puts("random chain cache race");
+		puts("random chain cache drain race");
 		return 0;
 	}
 	if (argc > 3) {
@@ -1223,6 +1277,8 @@ main(int argc, char **argv)
 		scenario_chain();
 	} else if (strcmp(argv[1], "cache") == 0) {
 		scenario_cache();
+	} else if (strcmp(argv[1], "drain") == 0) {
+		scenario_drain();
 	} else if (strcmp(argv[1], "race") == 0) {
 		scenario_race(3000);
 	} else if (strcmp(argv[1], "save") == 0 && argc > 2) {
