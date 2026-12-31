@@ -14,6 +14,7 @@
  *   random   thousands of random changes, commits of every kind between them, and after each round the device as it
  *            was at a random write (power lost there) mounted again: its tree must be the last commit that was down.
  *   chain    more deltas than RF_MAX_DELTAS: a full commit comes by itself, and the store reads back throughout.
+ *   cache    the read cache and read-ahead fit the shared data budget or are left out.
  *   race     ramfs.c's own ramfs_read and ramfs_pagein (cut out of the file into ramfs_reads.inc) in several threads, on a
  *            slow device, while files are written, cut and committed: every page read is one whole version of that page
  *            of that file, no older than the one there when the read began, and the read cache is what the device has.
@@ -76,7 +77,7 @@ typedef uint64_t user_addr_t;
 #define KMA_ZERO                0
 #define KMA_NOPAGEWAIT          0
 #define KMA_DATA                0
-#define KMA_DATA_SHARED         0
+#define KMA_DATA_SHARED         1
 #define VM_KERN_MEMORY_FILE     0
 #define LCK_ATTR_NULL           NULL
 #define PRIBIO                  16
@@ -108,6 +109,8 @@ t_kalloc_data(size_t size)
 #define os_atomic_load(p, o)            (*(p))
 #define os_atomic_inc(p, o)             (++*(p))
 #define os_atomic_dec(p, o)             (--*(p))
+#define os_atomic_add(p, n, o)          (*(p) += (n))
+#define os_atomic_sub(p, n, o)          (*(p) -= (n))
 #define LCK_GRP_DECLARE(name, str)      int name
 #define lck_rw_init(l, g, a)            ((void)0)
 #define lck_rw_destroy(l, g)            ((void)0)
@@ -153,12 +156,20 @@ static void absolutetime_to_nanoseconds(uint64_t a, uint64_t *ns) { *ns = a; }
 static struct mach_vm_range all_shared = { 0, ~(uintptr_t)0 };
 static struct mach_vm_range *kmem_range(vm_map_range_id_t id) { (void)id; return &all_shared; }
 static void *kernel_map;
+static bool refuse_pool;
 static kern_return_t
 kmem_alloc(void *map, vm_offset_t *addr, size_t size, int flags, int tag)
 {
-	void *p = aligned_alloc(PAGE_SIZE, size);
+	void *p;
 
-	(void)map; (void)flags; (void)tag;
+	(void)map; (void)tag;
+	if (size > PAGE_SIZE) {
+		assert(flags & KMA_DATA_SHARED);
+		if (refuse_pool) {
+			return KERN_NO_SPACE;
+		}
+	}
+	p = aligned_alloc(PAGE_SIZE, size);
 	if (p == NULL) {
 		return KERN_NO_SPACE;
 	}
@@ -736,6 +747,46 @@ fresh_device(void)
 
 /* ---- scenarios ---- */
 
+static void
+scenario_cache(void)
+{
+	uint32_t cache = (1u << 20) / RF_BSIZE, ahead = RF_RA_POOL_N * RF_READ_BATCH;
+	const struct {
+		uint32_t room;
+		bool refuse, cached, ra;
+	} cases[] = {
+		{ cache - 1,         false, false, false },
+		{ cache,             false, true,  false },
+		{ cache + ahead - 1, false, true,  false },
+		{ cache + ahead,     false, true,  true  },
+		{ cache + ahead,     true,  false, false },
+	};
+
+	fresh_device();
+	ramfs_rcache_mb = 1;
+	for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		int error;
+		uint64_t start = ramfs_shared_cap(2) - cases[i].room - 2;  /* scratch and mbuf */
+		struct ramfs_mount *rm;
+		struct ramfs_flash *f;
+
+		ramfs_shared_pages = start;
+		refuse_pool = cases[i].refuse;
+		rm = t_mount(&error);
+		CHECK(rm != NULL, "mount with %u pages to spare (%d)", cases[i].room, error);
+		if (!rm) {
+			return;
+		}
+		f = rm->rm_flash;
+		CHECK(f->rcache_n == (cases[i].cached ? cache : 0), "cache with %u pages", cases[i].room);
+		CHECK((f->rcache_ra_pool != 0) == cases[i].ra, "read-ahead with %u pages", cases[i].room);
+		CHECK(ramfs_shared_pages == start + 2 + f->rcache_n + (f->rcache_ra_pool ? ahead : 0), "pool charges");
+		ramfs_flash_close(rm);
+		ramfs_flash_free(rm);
+		CHECK(ramfs_shared_pages == start, "pool charges returned");
+	}
+}
+
 /* every block the read cache has is what the device has there */
 static void
 check_cache(struct ramfs_mount *rm, const char *when)
@@ -1160,7 +1211,7 @@ int
 main(int argc, char **argv)
 {
 	if (argc < 2) {
-		puts("random chain race");
+		puts("random chain cache race");
 		return 0;
 	}
 	if (argc > 3) {
@@ -1170,6 +1221,8 @@ main(int argc, char **argv)
 		scenario_random(25, 300);
 	} else if (strcmp(argv[1], "chain") == 0) {
 		scenario_chain();
+	} else if (strcmp(argv[1], "cache") == 0) {
+		scenario_cache();
 	} else if (strcmp(argv[1], "race") == 0) {
 		scenario_race(3000);
 	} else if (strcmp(argv[1], "save") == 0 && argc > 2) {
