@@ -53,7 +53,21 @@ static struct {
 	size_t          frame_len;
 	id              frame_buffer;
 	uint64_t        frames, gpu_ns, copy_ns;
+	uint64_t        reused;
 } G;
+
+/*
+ * A frame that goes to two outputs of the same size and range needs one GPU render, not two: the
+ * graph asks PrimaryScaler and SecondaryScaler for the same geometry in the 1080p/720p 60 fps modes.
+ * The staging buffer stays the current frame's until the next input (its sequence/time changes).
+ */
+static struct {
+	bool            valid;
+	uint64_t        sequence, time;
+	const uint8_t  *frame;
+	uint32_t        width, height;
+	bool            video_range;
+} last_render;
 
 static void
 told(const char *format, ...)
@@ -218,6 +232,27 @@ failed(const char *what)
 static bool render_locked(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *frame, CVPixelBufferRef pb,
     uint32_t width, uint32_t height, bool video_range);
 
+/* the staging picture's lines into the graph's pixel buffer (locked, NV12) */
+static bool
+copy_out(CVPixelBufferRef pb, uint32_t width, uint32_t height, const struct gisp_params *P)
+{
+	const uint8_t *o = MSG(void *, id, SEL)(G.out, sel_registerName("contents"));
+	uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+	size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+	size_t uv_row = ((size_t)width + 1) / 2 * 2;
+
+	if (o == NULL || y == NULL || uv == NULL) {
+		return false;
+	}
+	for (uint32_t r = 0; r < height; r++) {
+		memcpy(y + r * ys, o + (size_t)r * P->y_stride, width);
+	}
+	for (uint32_t r = 0; r < (height + 1) / 2; r++) {
+		memcpy(uv + r * uvs, o + P->uv_off + (size_t)r * P->y_stride, uv_row);
+	}
+	return true;
+}
+
 bool
 gpu_isp_render(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *frame, CVPixelBufferRef pb, uint32_t width,
     uint32_t height, bool video_range)
@@ -238,6 +273,36 @@ render_locked(const struct isp *isp, const struct hakios_camera_frame *f, const 
 	if (!ready() || frame == NULL || (const uint8_t *)f != frame) {
 		return false;
 	}
+	isp_gpu_params(isp, f, width, height, video_range, &P);
+
+	size_t out_len = P.uv_off + (size_t)P.y_stride * ((height + 1) / 2);
+
+	if (G.out == nil || G.out_len < out_len) {
+		if (G.out != nil) {
+			MSG(void, id, SEL)(G.out, sel_registerName("release"));
+		}
+		G.out = MSG(id, id, SEL, unsigned long, unsigned long)(G.device, sel_registerName("newBufferWithLength:options:"), out_len, 0);
+		G.out_len = G.out != nil ? out_len : 0;
+		last_render.valid = false;
+		if (G.out == nil) {
+			failed("no staging buffer");
+			return false;
+		}
+	}
+	/*
+	 * The same frame to another output of the same geometry and range: the staging buffer is still
+	 * that frame's, so only its lines are copied.  Keyed by the frame's sequence and time, never only
+	 * by its address: the worker reads every frame into the same buffer.
+	 */
+	if (last_render.valid && last_render.frame == frame && last_render.sequence == f->sequence && last_render.time == f->time &&
+	    last_render.width == width && last_render.height == height && last_render.video_range == video_range && G.out != nil &&
+	    G.out_len >= out_len) {
+		if (copy_out(pb, width, height, &P)) {
+			G.reused++;
+			return true;
+		}
+		last_render.valid = false;
+	}
 	/* (the worker's frame is in the processor's memory, cached for its own readers: copied into the GPU's) */
 	size_t frame_bytes = (size_t)f->header_bytes + (size_t)f->stride * f->height;
 	uint64_t c0 = mach_absolute_time();
@@ -249,22 +314,6 @@ render_locked(const struct isp *isp, const struct hakios_camera_frame *f, const 
 		memcpy(G.frame, frame, frame_bytes);
 	}
 	uint64_t in_ticks = mach_absolute_time() - c0;
-
-	isp_gpu_params(isp, f, width, height, video_range, &P);
-
-	size_t out_len = P.uv_off + (size_t)P.y_stride * ((height + 1) / 2);
-
-	if (G.out == nil || G.out_len < out_len) {
-		if (G.out != nil) {
-			MSG(void, id, SEL)(G.out, sel_registerName("release"));
-		}
-		G.out = MSG(id, id, SEL, unsigned long, unsigned long)(G.device, sel_registerName("newBufferWithLength:options:"), out_len, 0);
-		G.out_len = G.out != nil ? out_len : 0;
-		if (G.out == nil) {
-			failed("no staging buffer");
-			return false;
-		}
-	}
 	void *pool = objc_autoreleasePoolPush();
 	uint64_t t0 = mach_absolute_time();
 
@@ -321,20 +370,22 @@ render_locked(const struct isp *isp, const struct hakios_camera_frame *f, const 
 		told("the kernel's command buffer ended with status %ld (%s)", status, text);
 		failed("a frame the GPU did not make");
 	} else {
-		const uint8_t *o = MSG(void *, id, SEL)(G.out, sel_registerName("contents"));
-		uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
-		size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
-		size_t uv_row = ((size_t)width + 1) / 2 * 2;
-
-		for (uint32_t r = 0; r < height; r++) {
-			memcpy(y + r * ys, o + (size_t)r * P.y_stride, width);
+		done = copy_out(pb, width, height, &P);
+		if (!done) {
+			failed("a frame could not be copied");
+		} else {
+			last_render.valid = true;
+			last_render.frame = frame;
+			last_render.sequence = f->sequence;
+			last_render.time = f->time;
+			last_render.width = width;
+			last_render.height = height;
+			last_render.video_range = video_range;
 		}
-		for (uint32_t r = 0; r < (height + 1) / 2; r++) {
-			memcpy(uv + r * uvs, o + P.uv_off + (size_t)r * P.y_stride, uv_row);
+		if (done) {
+			G.failures = 0;
+			G.frames++;
 		}
-		done = true;
-		G.failures = 0;
-		G.frames++;
 
 		static mach_timebase_info_data_t tb;
 
@@ -357,8 +408,8 @@ render_locked(const struct isp *isp, const struct hakios_camera_frame *f, const 
 
 			n = n ? n : 1;
 			told("%llu frames %ux%u on the GPU: %.1f ms the frame in, %.1f ms the kernel, %.1f ms the copy out, a frame; "
-			    "%.1f frames a second", (unsigned long long)G.frames, width, height, in_ns / 1e6 / n, G.gpu_ns / 1e6 / n,
-			    G.copy_ns / 1e6 / n, secs > 0 ? n / secs : 0);
+			    "%.1f frames a second; %llu extra outputs reused", (unsigned long long)G.frames, width, height, in_ns / 1e6 / n,
+			    G.gpu_ns / 1e6 / n, G.copy_ns / 1e6 / n, secs > 0 ? n / secs : 0, (unsigned long long)G.reused);
 			G.gpu_ns = G.copy_ns = in_ns = 0;
 			since = now;
 			last_frames = G.frames;

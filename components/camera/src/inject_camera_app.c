@@ -11,6 +11,7 @@
  * the picture fills the preview, as AVLayerVideoGravityResizeAspectFill would with one camera.
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreMedia/CoreMedia.h>
 #include <fcntl.h>
 #include <math.h>
 #include <objc/message.h>
@@ -21,8 +22,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
+#include <pthread.h>
 
 typedef struct { double x, y, w, h; } rect;
 
@@ -45,6 +48,27 @@ say(const char *format, ...)
 	if (fd >= 0) {
 		write(fd, line, strlen(line));
 		close(fd);
+	}
+	{
+		/* (2026-12-30) The Camera app's own lines, where they can be read over SSH. */
+		static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
+		static int log = -1;
+
+		pthread_mutex_lock(&log_lock);
+		if (log < 0) {
+			log = open("/private/var/tmp/camapp.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+			if (log >= 0) {
+				struct stat st;
+
+				if (fstat(log, &st) == 0 && st.st_size > 4 << 20) {
+					(void)ftruncate(log, 0);
+				}
+			}
+		}
+		if (log >= 0) {
+			write(log, line, strlen(line));
+		}
+		pthread_mutex_unlock(&log_lock);
 	}
 }
 
@@ -489,6 +513,24 @@ array_is(id a, const double *v, long n)
 static bool label_fix = true, fixing;
 
 /*
+ * (12-31) The ultra wide's whole frame is 1.292x wider than the wide's, not 2x.  Its crop starts at
+ * ZoomFactor 2 / 1.292 = 1.548 (camera_device.c).  Keeping the "0.5x" point at ZoomFactor 1.0 left
+ * every dial position from 0.5x to about 0.77x showing the same full ultra-wide frame.  Map the
+ * "0.5x" point to the factor where its full frame begins to crop, so 0.5x..1x is a continuous zoom
+ * from the full ultra wide to the full wide.  The front camera is a plain digital zoom, 1x..2x.
+ */
+#define BACK_ULTRA_ZOOM  (2.0 / 1.292)
+/* The button/dial label; the optical factor stays BACK_ULTRA_ZOOM. */
+#define BACK_ULTRA_LABEL 0.7
+#define FRONT_MAX_ZOOM   2.0
+
+/*
+ * Preliminary zoom data: the ultra-wide/wide ratio and the 0.5x/1x/2x framing still need
+ * calibration against real captures on the device.  Keep this note until the actual
+ * field-of-view changes have been measured on each camera module.
+ */
+
+/*
  * (12-03, owner: "the selfie camera is super zoomed in now -- put the SELFIE camera ONLY back how it was") The zoom hooks
  * below are the BACK camera's (three sensors behind one): with the front camera open the app gets its own answers again.
  * Which camera is open: the device of the last AVCaptureDeviceInput the app made (CAMCaptureEngine makes one at each
@@ -507,7 +549,9 @@ back_open(void)
  * the rest are on the dial. Our fake back camera is a plain wide camera, so the app's point list is [1, 2, max]
  * (the ultra wide and the wide, plus the maximum point, which is not a button at the maximum): the 5x button was
  * missing. The back camera behind it really has three sensors (camera_device.c), so make those lists the triple
- * camera's: [1, 2, 10, max] with the labels [0.5, 1, 5, max / 2]. The tests on the phone (CAMZoomControl with
+ * camera's: [1.548, 2, 10, max] with the labels [0.5, 1, 5, max / 2]. (12-31: 1.548 is the factor where the
+ * ultra wide's whole frame begins to crop; at 1.0 the 0.5x..0.77x part of the dial did not move.) The front
+ * camera's list is [1, 2] with the same labels. The tests on the phone (CAMZoomControl with
  * these four CAMZoomPoints) make buttons 0.5x, 1x and 5x; the maximum point stays the dial's end, not a button.
  */
 static bool
@@ -515,7 +559,7 @@ triple_lists(id factors, id labels, id *outFactors, id *outLabels)
 {
 	long n = array_count(factors);
 	double first = n > 0 ? array_double(factors, 0) : 0, most = n > 0 ? array_double(factors, n - 1) : 0;
-	double tf[4] = { 1, 2, 10, most }, tl[4] = { 0.5, 1, 5, most / 2 };
+	double tf[4] = { BACK_ULTRA_ZOOM, 2, 10, most }, tl[4] = { BACK_ULTRA_LABEL, 1, 5, most / 2 };
 	bool f_ok, l_ok;
 
 	if (!label_fix || !back_open() || n < 2 || n > 4 || fabs(first - 1) > 1e-6 || most <= 10) {
@@ -536,9 +580,43 @@ triple_lists(id factors, id labels, id *outFactors, id *outLabels)
 }
 
 /*
+ * (12-31) The front camera: the app's own list ends at its old limit (1.31x) or at no zoom at all.  Give it
+ * the two points the owner asked for, 1x and 2x.  With the camera not the front one the back camera's lists
+ * above are used instead.
+ */
+static bool
+front_lists(id factors, id labels, id *outFactors, id *outLabels)
+{
+	long n = array_count(factors);
+	double first = n > 0 ? array_double(factors, 0) : 0, most = n > 0 ? array_double(factors, n - 1) : 0;
+	double tf[2] = { 1, FRONT_MAX_ZOOM }, tl[2] = { 1, FRONT_MAX_ZOOM };
+	bool f_ok, l_ok;
+
+	if (!label_fix || back_open() || n < 1 || n > 4 || fabs(first - 1) > 1e-6) {
+		return false;
+	}
+	if (n > 1 && (most <= 1.0 || most > FRONT_MAX_ZOOM + 0.01)) {
+		return false;
+	}
+	f_ok = array_is(factors, tf, 2);
+	l_ok = array_is(labels, tl, 2);
+	if (f_ok && l_ok) {
+		return false;
+	}
+	if (outFactors != NULL) {
+		*outFactors = f_ok ? factors : number_array(tf, 2);
+	}
+	if (outLabels != NULL) {
+		*outLabels = l_ok ? labels : number_array(tl, 2);
+	}
+	return true;
+}
+
+/*
  * (12-03 all121: with the most zoom 40 the plain list is [1 40] -- the list ENDS at the most zoom -- and [1 5] matched no more.)
  * The control's lists, once either is set: [1 M] (labels the same or half -- the multiplier) becomes the triple camera's
- * [1 2 10 M] / [0.5 1 5 M/2]; [1 2 M] / [0.5 1 M/2] (the app's own for its dual device) gets the tele's point 10 / 5 too.
+ * [1.548 2 10 M] / [0.5 1 5 M/2]; [1 2 M] / [0.5 1 M/2] (the app's own for its dual device) gets the tele's point 10 / 5 too.
+ * (12-31) The front camera's [1 M] becomes [1 2] / [1 2].
  */
 static void
 zoom_points_fix(id self)
@@ -560,7 +638,7 @@ zoom_points_fix(id self)
 	bool dual = n == 3 && fabs(first - 1) < 1e-6 && fabs(array_double(zooms, 1) - 2) < 1e-6 && most > 10;
 
 	if (plain || dual) {
-		double tz[4] = { 1, 2, 10, most }, tl[4] = { 0.5, 1, 5, most / 2 };
+		double tz[4] = { BACK_ULTRA_ZOOM, 2, 10, most }, tl[4] = { BACK_ULTRA_LABEL, 1, 5, most / 2 };
 
 		if (array_is(zooms, tz, 4) && array_is(labels, tl, 4)) {
 			return;
@@ -569,16 +647,29 @@ zoom_points_fix(id self)
 		original_set_zoom_factors(self, sel_registerName("_setZoomFactors:"), number_array(tz, 4));
 		original_set_display_factors(self, sel_registerName("_setDisplayZoomFactors:"), number_array(tl, 4));
 		fixing = false;
-		say("hakios: Camera: zoom points: factors [%s] labels [%s] -> the triple camera's [1 2 10 %g] / [0.5 1 5 %g]\n", z, d, most,
+		say("hakios: Camera: zoom points: factors [%s] labels [%s] -> the triple camera's [%g 2 10 %g] / [0.7 1 5 %g]\n", z, d,
+		    BACK_ULTRA_ZOOM, most,
 		    most / 2);
+	} else if (!back_open() && n >= 1 && n <= 4 && fabs(first - 1) < 1e-6 &&
+	    (n == 1 || (most > 1.0 && most <= FRONT_MAX_ZOOM + 0.01))) {
+		double tf[2] = { 1, FRONT_MAX_ZOOM }, tl[2] = { 1, FRONT_MAX_ZOOM };
+
+		if (array_is(zooms, tf, 2) && array_is(labels, tl, 2)) {
+			return;
+		}
+		fixing = true;
+		original_set_zoom_factors(self, sel_registerName("_setZoomFactors:"), number_array(tf, 2));
+		original_set_display_factors(self, sel_registerName("_setDisplayZoomFactors:"), number_array(tl, 2));
+		fixing = false;
+		say("hakios: Camera: zoom points: factors [%s] labels [%s] -> the front camera's [1 2] / [1 2]\n", z, d);
 	} else if (n == 4 && fabs(array_double(zooms, 2) - 10) < 1e-6 && array_count(labels) != 4) {
 		/* (ours, its labels set again by the app alone) */
-		double tl[4] = { 0.5, 1, 5, most / 2 };
+		double tl[4] = { BACK_ULTRA_LABEL, 1, 5, most / 2 };
 
 		fixing = true;
 		original_set_display_factors(self, sel_registerName("_setDisplayZoomFactors:"), number_array(tl, 4));
 		fixing = false;
-		say("hakios: Camera: zoom points: labels [%s] for [%s] -> [0.5 1 5 %g]\n", d, z, most / 2);
+		say("hakios: Camera: zoom points: labels [%s] for [%s] -> [0.7 1 5 %g]\n", d, z, most / 2);
 	} else {
 		say("hakios: Camera: zoom points: factors [%s] labels [%s] (left)\n", z, d);
 	}
@@ -616,6 +707,23 @@ back_device(long device)
 	return !(device == 1 || (device >= 8 && device <= 13));
 }
 
+/* (12-31) the front camera's CAMCaptureDevice numbers (the same table as back_device's fallback) */
+static bool
+front_device(long device)
+{
+	static long (*position_for)(long);
+	static bool looked;
+
+	if (!looked) {
+		looked = true;
+		position_for = (long (*)(long))dlsym(RTLD_DEFAULT, "CAMCaptureDevicePositionForDevice");
+	}
+	if (position_for != NULL) {
+		return position_for(device) == 1;
+	}
+	return device == 1 || (device >= 8 && device <= 13);
+}
+
 static double
 max_zoom(id self, SEL sel, long mode, long device, long video, long stabilization, bool resolve)
 {
@@ -624,8 +732,12 @@ max_zoom(id self, SEL sel, long mode, long device, long video, long stabilizatio
 	double r = original_max_zoom(self, sel, mode, device, video, stabilization, resolve), out = r;
 	bool known = false;
 
-	if (label_fix && back_open() && back_device(device) && r > 1.0 && r < BACK_MAX_ZOOM) {
-		out = BACK_MAX_ZOOM;
+	if (label_fix && r > 1.0) {
+		if (back_device(device) && r < BACK_MAX_ZOOM) {
+			out = BACK_MAX_ZOOM;
+		} else if (front_device(device) && r < FRONT_MAX_ZOOM) {
+			out = FRONT_MAX_ZOOM;
+		}
 	}
 	for (int i = 0; i < nsaid; i++) {
 		known |= said[i][0] == mode && said[i][1] == device;
@@ -670,6 +782,9 @@ get_zoom_factors(id self, SEL sel)
 	if (triple_lists(zooms, nil, &nz, &nl)) {
 		return nz != nil ? nz : zooms;
 	}
+	if (front_lists(zooms, nil, &nz, &nl)) {
+		return nz != nil ? nz : zooms;
+	}
 	return zooms;
 }
 
@@ -681,6 +796,9 @@ get_display_zoom_factors(id self, SEL sel)
 	id nz = nil, nl = nil;
 
 	if (triple_lists(zooms, labels, &nz, &nl)) {
+		return nl != nil ? nl : labels;
+	}
+	if (front_lists(zooms, labels, &nz, &nl)) {
 		return nl != nil ? nl : labels;
 	}
 	return labels;
@@ -728,8 +846,9 @@ triple_points(id points, const char *where)
 {
 	id pf = points_factors(points), pd = points_displays(points), nf = nil, nd = nil, out;
 	char a[160], b[160];
+	bool back = triple_lists(pf, pd, &nf, &nd);
 
-	if (!triple_lists(pf, pd, &nf, &nd)) {
+	if (!back && !front_lists(pf, pd, &nf, &nd)) {
 		return points;
 	}
 	out = make_zoom_points(nf, nd);
@@ -738,7 +857,7 @@ triple_points(id points, const char *where)
 	}
 	array_text(pf, a, sizeof(a));
 	array_text(pd, b, sizeof(b));
-	say("hakios: Camera: %s: zoomPoints [%s]/[%s] -> the triple camera's\n", where, a, b);
+	say("hakios: Camera: %s: zoomPoints [%s]/[%s] -> the %s camera's\n", where, a, b, back ? "triple" : "front");
 	return out;
 }
 
@@ -747,8 +866,9 @@ triple_factor_arrays(id *factors, id *labels, const char *where)
 {
 	id nf = nil, nl = nil;
 	char a[160], b[160];
+	bool back = triple_lists(*factors, *labels, &nf, &nl);
 
-	if (!triple_lists(*factors, *labels, &nf, &nl)) {
+	if (!back && !front_lists(*factors, *labels, &nf, &nl)) {
 		return false;
 	}
 	array_text(*factors, a, sizeof(a));
@@ -759,7 +879,7 @@ triple_factor_arrays(id *factors, id *labels, const char *where)
 	if (nl != nil) {
 		*labels = nl;
 	}
-	say("hakios: Camera: %s: zoom factors [%s] labels [%s] -> the triple camera's\n", where, a, b);
+	say("hakios: Camera: %s: zoom factors [%s] labels [%s] -> the %s camera's\n", where, a, b, back ? "triple" : "front");
 	return true;
 }
 
@@ -831,7 +951,15 @@ static int buttons_said;
 static double
 button_zoom(id self, SEL sel, double label, long device)
 {
-	double r = original_button_zoom(self, sel, label, device), out = label_fix && back_open() && back_device(device) ? label * 2 : r;
+	double r = original_button_zoom(self, sel, label, device), out = r;
+	bool back = back_device(device), front = front_device(device);
+
+	if (label_fix && back) {
+		out = (fabs(label - BACK_ULTRA_LABEL) < 1e-3 || fabs(label - 0.5) < 1e-3) ?
+		    BACK_ULTRA_ZOOM : label * 2;
+	} else if (label_fix && front) {
+		out = label < 1 ? 1 : label > FRONT_MAX_ZOOM ? FRONT_MAX_ZOOM : label;
+	}
 
 	if (buttons_said++ < 20) {
 		say("hakios: Camera: button %.2fx on device %ld: zoom %.2f -> %.2f\n", label, device, r, out);
@@ -848,6 +976,25 @@ static void (*original_fig_ramp_zoom)(id, SEL, double, float);
 static bool opening_done;
 static int zoom_sets_said;
 
+/*
+ * (2026-12-30) The app keeps its capture session when it goes to the background, so the input
+ * is not created again and its 0.5x state comes back.  Each time it enters the foreground is a
+ * new opening: let opening_zoom take the first low zoom to 1x again.  Only the earlier
+ * WillEnterForeground is observed; DidBecomeActive can arrive after that first zoom and would
+ * leave the guard armed for the user's next 0.5x tap.
+ */
+static void
+app_active(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info)
+{
+	(void)center;
+	(void)observer;
+	(void)name;
+	(void)object;
+	(void)info;
+	opening_done = false;
+	say("hakios: Camera: application in foreground: opening zoom guard fresh\n");
+}
+
 static double
 opening_zoom(id self, double factor, const char *how)
 {
@@ -858,9 +1005,9 @@ opening_zoom(id self, double factor, const char *how)
 	if (position == 1 || position == 2) {
 		front_open = position == 2;
 	}
-	if (label_fix && !opening_done && position == 1 && now_seconds() - launch_seconds < 10) {
+	if (label_fix && !opening_done && position == 1) {
 		opening_done = true;
-		if (factor < 1.5) {
+		if (factor < BACK_ULTRA_ZOOM + 0.05) {
 			out = 2.0;
 		}
 	}
@@ -894,6 +1041,11 @@ input_init(id self, SEL sel, id device, id *error)
 		if (position == 1 || position == 2) {
 			bool front = position == 2;
 
+			if (!front) {
+				/* (2026-12-30) every newly opened back-camera input starts at 1x */
+				opening_done = false;
+				say("hakios: Camera: the back camera input opened: the opening zoom guard is fresh\n");
+			}
 			if (front != front_open) {
 				say("hakios: Camera: the %s camera opened: the back's zoom hooks %s\n", front ? "front" : "back",
 				    front ? "step aside" : "on");
@@ -974,7 +1126,7 @@ hook_multiplier(void)
 	original_fig_ramp_zoom = (void (*)(id, SEL, double, float))hook_in("AVCaptureFigVideoDevice", "rampToVideoZoomFactor:withRate:",
 	    (IMP)fig_ramp_zoom);
 	say("hakios: Camera: triple zoom buttons: the 5x point is in the back camera's zoomPoints\n");
-	say("hakios: Camera: zoom labels: the back camera's halved (\"1x\" = the wide at 2.0, \"0.5x\" = the ultra wide at 1.0)\n");
+	say("hakios: Camera: zoom labels: the back camera's halved (\"1x\" = the wide at 2.0, \"0.7x\" = the ultra wide at 1.548)\n");
 	return true;
 }
 
@@ -987,6 +1139,187 @@ cstring_of(id s, char *out, size_t size)
 	}
 }
 
+/*
+ * (2027-01-01) Automatic still flash.
+ *
+ * Camera.app's photo request for Auto has its flashMode already resolved to Off: this capture
+ * stack does not feed AVFoundation's scene monitoring (isFlashScene never becomes true), so the
+ * app resolves Auto to Off itself and our HAL only ever receives ForceFlashOff.  The live choice
+ * is carried by the CAMFlashCommand that CameraUI creates with initWithFlashMode: when the flash
+ * mode changes.  Record that mode, and when the request's settings are built for Auto, a back
+ * camera and a genuinely long exposure, change the request from Off to On.  Explicit Off and On
+ * are the app's own decisions and are left alone.  The persisted
+ * CAMUserPreferenceDesiredFlashMode is only the fallback before any command is seen.
+ */
+static long command_flash_mode = -1;    /* the last CAMFlashCommand's mode (0 Off, 1 On, 2 Auto) */
+static bool flash_hook_tried, flash_hook_ok, flash_position_said;
+
+static long
+desired_flash_mode(void)
+{
+	CFNumberRef n = CFPreferencesCopyAppValue(CFSTR("CAMUserPreferenceDesiredFlashMode"), CFSTR("com.apple.camera"));
+	long mode = 2;
+
+	if (n != NULL) {
+		if (CFGetTypeID(n) == CFNumberGetTypeID()) {
+			CFNumberGetValue(n, kCFNumberLongType, &mode);
+		}
+		CFRelease(n);
+	}
+	return mode;
+}
+
+static long
+ui_flash_mode(void)
+{
+	long mode = __atomic_load_n(&command_flash_mode, __ATOMIC_SEQ_CST);
+
+	if (mode >= 0 && mode <= 2) {
+		return mode;
+	}
+	return desired_flash_mode();
+}
+
+static bool
+flash_scene_dark(float *iso_out, double *seconds_out)
+{
+	float iso = 0;
+	double seconds = 0;
+	id *media = dlsym(RTLD_DEFAULT, "AVMediaTypeVideo");
+	Class dc = objc_getClass("AVCaptureDevice");
+	id dev = media != NULL && *media != nil && dc != Nil ?
+	    ((id (*)(id, SEL, id))objc_msgSend)((id)dc, sel_registerName("defaultDeviceWithMediaType:"), *media) : nil;
+
+	if (dev != nil) {
+		CMTime d = ((CMTime (*)(id, SEL))objc_msgSend)(dev, sel_registerName("exposureDuration"));
+
+		iso = ((float (*)(id, SEL))objc_msgSend)(dev, sel_registerName("ISO"));
+		if (d.timescale > 0) {
+			seconds = (double)d.value / d.timescale;
+		}
+	}
+	if (iso_out != NULL) {
+		*iso_out = iso;
+	}
+	if (seconds_out != NULL) {
+		*seconds_out = seconds;
+	}
+	/* (the ISO property stays at the format's minimum here; the exposure time is the sign) */
+	return seconds > 0 && (seconds >= 0.03 || iso * seconds >= 10.0);
+}
+
+/* the AVCaptureDevice in the request's CAMCaptureCommandContext: back 1, front 2, unknown -1 */
+static long
+context_video_position(id context)
+{
+	Ivar iv = NULL;
+	const char *type;
+	id dev;
+
+	if (context == nil) {
+		return -1;
+	}
+	for (Class c = object_getClass(context); c != Nil; c = class_getSuperclass(c)) {
+		iv = class_getInstanceVariable(c, "_currentVideoDevice");
+		if (iv != NULL) {
+			break;
+		}
+	}
+	if (iv == NULL) {
+		return -1;
+	}
+	type = ivar_getTypeEncoding(iv);
+	if (type == NULL || type[0] != '@') {
+		return -1;
+	}
+	dev = object_getIvar(context, iv);
+	if (dev == nil || class_getInstanceMethod(object_getClass(dev), sel_registerName("position")) == NULL) {
+		return -1;
+	}
+	return ((long (*)(id, SEL))objc_msgSend)(dev, sel_registerName("position"));
+}
+
+static id (*original_flash_command_init)(id, SEL, long);
+
+static id
+flash_command_init(id self, SEL sel, long mode)
+{
+	static long last = -1;
+
+	__atomic_store_n(&command_flash_mode, mode, __ATOMIC_SEQ_CST);
+	if (mode != last) {
+		last = mode;
+		say("hakios: Camera: flash command mode %ld\n", mode);
+	}
+	return original_flash_command_init(self, sel, mode);
+}
+
+static id (*original_capture_settings_with_context)(id, SEL, id);
+
+static id
+capture_settings_with_context(id self, SEL sel, id context)
+{
+	id settings = original_capture_settings_with_context(self, sel, context);
+
+	if (settings != nil) {
+		long mode = ((long (*)(id, SEL))objc_msgSend)(settings, sel_registerName("flashMode"));
+
+		if (mode == 0 || mode == 2) {
+			long ui = ui_flash_mode();
+
+			if (ui == 2) {
+				float iso = 0;
+				double seconds = 0;
+				bool dark = flash_scene_dark(&iso, &seconds);
+
+				if (seconds > 0) {
+					long position = context_video_position(context);
+
+					if (position == 1) {
+						if (dark) {
+							if (mode != 1) {
+								((void (*)(id, SEL, long))objc_msgSend)(settings,
+								    sel_registerName("setFlashMode:"), 1);
+							}
+							say("hakios: Camera: Auto still flash On: back camera, dark (ISO %.0f, %.1f ms)\n",
+							    iso, seconds * 1000);
+						} else if (mode == 2) {
+							((void (*)(id, SEL, long))objc_msgSend)(settings,
+							    sel_registerName("setFlashMode:"), 0);
+						}
+					} else if (dark && !flash_position_said) {
+						flash_position_said = true;
+						say("hakios: Camera: Auto flash left Off: camera position %ld is not the back camera\n",
+						    position);
+					}
+				}
+			}
+		}
+	}
+	return settings;
+}
+
+static bool
+hook_auto_flash(void)
+{
+	if (flash_hook_tried) {
+		return flash_hook_ok;
+	}
+	if (objc_getClass("CAMStillImageCaptureRequest") == Nil || objc_getClass("CAMFlashCommand") == Nil) {
+		return false;
+	}
+	flash_hook_tried = true;
+	original_capture_settings_with_context = (id (*)(id, SEL, id))hook_in("CAMStillImageCaptureRequest",
+	    "capturePhotoSettingsWithContext:", (IMP)capture_settings_with_context);
+	original_flash_command_init = (id (*)(id, SEL, long))hook_in("CAMFlashCommand", "initWithFlashMode:",
+	    (IMP)flash_command_init);
+	flash_hook_ok = original_capture_settings_with_context != NULL && original_flash_command_init != NULL;
+	if (flash_hook_ok) {
+		say("hakios: Camera: Auto still flash uses the flash command's mode and the exposure\n");
+	}
+	return flash_hook_ok;
+}
+
 static void *
 zoom_watch(void *arg)
 {
@@ -995,6 +1328,9 @@ zoom_watch(void *arg)
 	id *media = dlsym(RTLD_DEFAULT, "AVMediaTypeVideo");
 
 	for (int tick = 0; tick < 2400; tick++) {         /* (50 ms ticks: the hook early; the numbers once a second) */
+		if (!flash_hook_tried) {
+			(void)hook_auto_flash();
+		}
 		if (multiplier && !hooked) {
 			hooked = hook_multiplier();
 		}
@@ -1041,6 +1377,8 @@ camera_app_init(void)
 		return;
 	}
 	launch_seconds = now_seconds();
+	CFNotificationCenterAddObserver(CFNotificationCenterGetLocalCenter(), NULL, app_active,
+	    CFSTR("UIApplicationWillEnterForegroundNotification"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
 	/*
 	 * (12-03) hook_default_zoom() no longer: the app's 2.0 at the open IS the wide's whole frame ("1x" with the multiplier
 	 * above), and 1.0 is now the ultra wide's (camera_device.c)

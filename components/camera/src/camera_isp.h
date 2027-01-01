@@ -16,6 +16,7 @@
 
 struct isp_stats {
 	double          mean[3];        /* R, G, B above black, in 10-bit steps */
+	double          center[3];      /* R, G, B with the central half of the frame weighted twice (face metering) */
 	double          bright;         /* the level of green that 1 % of the cells are above */
 	uint32_t        hist[64];       /* green above black, 16 steps a bin */
 	uint32_t        cells;
@@ -70,21 +71,43 @@ struct isp_tuning {
 
 struct isp {
 	float           wb[3];          /* the white balance's gains, green 1 */
+	bool            wb_locked;      /* (LockAWBNow: freeze the gains until UnlockAWBNow) */
 	bool            wb_started;     /* they have been a picture's: from then on a little of the way at a time */
 	uint64_t        wb_sequence;    /* the frame they were last changed with */
 	float           wb_to[2];       /* what they are on their way to (red, blue) ... */
 	float           wb_neutral;     /* ... and how much of that is the nearly grey cells' (0 to 1) */
 	float           digital;        /* more gain, for what AE cannot reach with the sensor's */
+	float           digital_max;    /* the most of it AE may ask for (4x, 22.5x on the telephoto) */
+	float           exposure_bias;  /* (EV from the capture stream's ExposureBias; 0 is the automatic target) */
+	bool            ae_locked;      /* (LockAENow: hold the base exposure until UnlockAENow) */
+	double          ae_lock_now;    /* (the exposure product when the lock began) */
+	float           ae_lock_bias0;  /* (ExposureBias EV when the lock began) */
+	float           ae_lock_sent_bias; /* (the bias of the last exposure sent while locked) */
+	bool            ae_lock_prev;   /* (was locked on the previous frame; edge detection) */
+	int32_t         ae_max_gain;    /* (AEMaxGain in the frames' gain units; 0 leaves the sensor's gain_max) */
+	bool            chroma_nr, temporal_nr; /* (the stream's noise-reduction switches) */
+	bool            meter_center;   /* AEMeteringMode Face/Center/Spot: use the centre-weighted green mean */
+	float           denoise;        /* (still-image NR strength from HyperOS's per-lens noise curves; 0: off) */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
 	float           asked_zoom;     /* the graph's ZoomFactor this zoom stands for (0: zoom itself): the metadata's */
 	bool            turned;         /* the picture turned half round (a sensor mounted the other way up) */
 	float           ccm[3][3];      /* the colour matrix, camera RGB (white balanced) to linear sRGB; rows sum to 1 */
 	struct isp_lsc  lsc;
+	/* the lens's own EEPROM lens shading (drivers/board/camera_sm8850.c): relative sensitivity, 0..1023, R/Gr/Gb/B per cell */
+	uint16_t        unit_lsc[4 * LSC_H * LSC_W];
+	bool            unit_lsc_ok;
+	/* the module's EEPROM WBInfo calibration: R, G, B as Q10 values, with wbqValue their Q scale */
+	uint16_t        unit_wb[3];
+	uint16_t        unit_wb_q;
+	bool            unit_wb_ok;
 	uint8_t         gamma[4096];    /* linear (959 above black is 3836) to 8 bits, sRGB's curve */
 	uint32_t        asked_lines, asked_gain, asked_frame_lines;     /* what AE asked for last */
 	bool            asked;
 	unsigned        asked_wait;     /* (12-03) frames since the last ask without it in them: after 15, AE goes on anyway */
+	unsigned        ae_frames;      /* frames since the sensor started: the first few are still settling */
 	uint32_t        max_frame_lines;        /* the longest frame AE may ask for (0: twice the shortest) */
+	uint32_t        fps_max;                /* the stream's maximum frame rate (0: no frame-interval limit) */
+	double          ae_handoff_ns;          /* equivalent exposure of the previous lens for the first AE command (0: none) */
 	struct isp_tuning *tuning;              /* isp_load_tuning()'s, or none */
 };
 
@@ -140,6 +163,8 @@ void isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_fra
     bool video_range);
 void isp_render_full_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t first_row, uint32_t end_row, bool video_range);
+/* the still picture's spatial denoiser (strength isp->denoise; 0 leaves the planes alone) */
+void isp_denoise_still(const struct isp *isp, uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height);
 /*
  * Lens shading measured from a frame of a flat field (a white sheet held over the lens, evenly lit):
  * each colour's level at each grid point (a block's mean) over the brightest of its own; false if
@@ -147,6 +172,10 @@ void isp_render_full_nv12(const struct isp *isp, const struct hakios_camera_fram
  */
 bool isp_lsc_from_flat(struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, float *min_ratio);
 void isp_set_ccm(struct isp *isp, const float m[9]);
+/* the lens's EEPROM lens-shading block (4-byte header 01 55 00 00 and 884 big-endian values); NULL/0 clears it */
+void isp_set_unit_lsc(struct isp *isp, const uint8_t *block, size_t len);
+/* the module's EEPROM WBInfo calibration (three Q10 channel values and their Q scale); any zero clears it */
+void isp_set_unit_wb(struct isp *isp, uint16_t r, uint16_t g, uint16_t b, uint16_t q);
 /* the tuning in PATH (components/camera/tools/camtuning.py's) in place of the one there was: false, and none, if it is not one */
 bool isp_load_tuning(struct isp *isp, const char *path);
 /* the colour matrix and lens shading for a scene of this lux index and colour temperature, from the tuning */

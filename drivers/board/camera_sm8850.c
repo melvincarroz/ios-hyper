@@ -43,13 +43,17 @@
 #include <kern/locks.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
+#include <libkern/OSAtomic.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
+#include <sys/vnode.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/kauth.h>
 #include <sys/uio.h>
 #include <miscfs/devfs/devfs.h>
 #include <vm/vm_kern.h>
@@ -66,6 +70,8 @@ extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
 extern bool hakios_touch_smmu_share(uint64_t iova, uint64_t l3, uint32_t *bank);
 extern lck_mtx_t hakios_rsc_lock;            /* RPMh's sequencer, shared with the DSPs' drivers */
 extern int proc_selfpid(void);
+extern void hakios_ssc_tof(bool on);
+extern void hakios_ssc_ois(bool on);
 
 #define TLMM_PHYS               0x0f100000UL
 #define TLMM_SIZE               0x100000UL
@@ -191,6 +197,17 @@ wr(vm_offset_t address, uint32_t value)
 	__asm__ volatile ("dsb sy" ::: "memory");
 }
 
+/*
+ * (2026-12-30) A store for the bit-banged I2C's own GPIO edges.  The TLMM is device memory and
+ * the edges are ordered by the half-bit delays; a full system barrier after every edge was most
+ * of the time a sensor table (and the tele's OIS firmware) spent starting.
+ */
+static inline void
+wr_fast(vm_offset_t address, uint32_t value)
+{
+	__asm__ volatile ("str %w0, [%1]" : : "rZ" (value), "r" (address) : "memory");
+}
+
 static void
 us(uint32_t n)
 {
@@ -250,8 +267,12 @@ static unsigned sda_pin, scl_pin;
 /*
  * (2026-12-03) half a bit's time, microseconds: 5 (about 100 kHz, as ever) unless boot-arg cam8_i2c_us=N says otherwise
  * -- the wide's table is ~9400 bytes, most of the back camera's slow start (camera_timing lines say how long)
+ *
+ * (2027-01-01) cam8_i2c_ns=N sets the half-bit directly in nanoseconds (clamped to 250..50000) and takes
+ * precedence over cam8_i2c_us when non-zero; 500 is half the old 1 us setting, a faster I2C bus.
  */
 static uint32_t i2c_half_us = 2;        /* (12-03: 2 since owner's test -- both cameras normal, back opens in ~1.5 s) */
+static uint32_t i2c_half_ns;            /* the finer setting (cam8_i2c_ns); 0: use i2c_half_us */
 static uint64_t i2c_half_ticks;         /* the same in mach_absolute_time's ticks (hakios_cam8_init()) */
 /*
  * boot-arg cam8_pause_max=N: each of a table's pauses at most N ms (0: as traced). Default 30 since 12-03: the wide's
@@ -271,6 +292,15 @@ half_bit(void)
 
 	while (mach_absolute_time() < end) {
 	}
+}
+
+/* diagnostic: change the bus half-bit time (and its tick count) */
+static void
+i2c_set_half_us(uint32_t us)
+{
+	i2c_half_us = us;
+	i2c_half_ns = 0;
+	nanoseconds_to_absolutetime((uint64_t)us * 1000, &i2c_half_ticks);
 }
 
 /* (2026-12-03) how long a camera's start takes, step by step: "cam8: timing: STEP +N ms" from sensor_run()'s start */
@@ -309,7 +339,7 @@ static bool sda_high;                   /* as last driven: written again only wh
 static void
 quick_line(unsigned n, uint32_t released, bool high)
 {
-	wr(pin(n), released | (high ? 0 : CFG_OUTPUT));
+	wr_fast(pin(n), released | (high ? 0 : CFG_OUTPUT));
 }
 
 static uint32_t
@@ -321,26 +351,29 @@ released_cfg(unsigned n)
 static void
 i2c_start(void)
 {
-	line(sda_pin, true);
-	line(scl_pin, true);
 	sda_cfg = released_cfg(sda_pin);
 	scl_cfg = released_cfg(scl_pin);
+	quick_line(sda_pin, sda_cfg, true);
+	quick_line(scl_pin, scl_cfg, true);
+	sda_high = true;
 	half_bit();
-	line(sda_pin, false);
+	quick_line(sda_pin, sda_cfg, false);
 	sda_high = false;
 	half_bit();
-	line(scl_pin, false);
+	quick_line(scl_pin, scl_cfg, false);
 	half_bit();
 }
 
 static void
 i2c_stop(void)
 {
-	line(sda_pin, false);
+	quick_line(sda_pin, sda_cfg, false);
+	sda_high = false;
 	half_bit();
-	line(scl_pin, true);
+	quick_line(scl_pin, scl_cfg, true);
 	half_bit();
-	line(sda_pin, true);
+	quick_line(sda_pin, sda_cfg, true);
+	sda_high = true;
 	half_bit();
 }
 
@@ -355,7 +388,7 @@ i2c_bit(bool out)
 	}
 	half_bit();
 	quick_line(scl_pin, scl_cfg, true);
-	for (unsigned stretched = 0; !level_of(scl_pin) && stretched < 100; stretched++) {
+	for (unsigned stretched = 0; !level_of(scl_pin) && stretched < 20000; stretched++) {
 		half_bit();
 	}
 	half_bit();
@@ -627,6 +660,11 @@ rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
 	return done;
 }
 
+/*
+ * Every camera LDO's high-power mode on the chip is 7.  The 3 and 4 in
+ * the device tree (qcom-rpmh-regulator.c) are Linux's regulator framework
+ * mode numbers (retention and low power), not chip register values.
+ */
 /* a regulator on (voltage, high-power mode for an LDO, enable) or off */
 static bool
 supply(const struct supply *s, bool on)
@@ -1596,7 +1634,8 @@ static const struct cam_link links[] = {
 	   * now held at 0x1e6e (unity = most): ~60x the start, the picture overexposed in daylight (owner 12-03). Unity 0x0080,
 	   * most 0x1f00.
 	   */
-	  { 0x0f, 0x38, 0 }, "L3I_E0", 4096, 2304, 0, AE_SC, 0x3107, 0xb77d, 7940, 7940 /* cam8c1: stalled at 23820 */, 7904, 0x1e6e, 0x0080, 0x1f00, 36, "STX9500U", 0,
+	  /* (2027-01-01) vts 3300: the wide sensor's 60 fps mode; the HAL holds 30 fps streams at 6600 lines */
+	  { 0x0f, 0x38, 0 }, "L3I_E0", 4096, 2304, 0, AE_SC, 0x3107, 0xb77d, 3300, 7940 /* cam8c1: stalled at 23820 */, 7904, 0x1e6e, 0x0080, 0x1f00, 36, "STX9500U", 0,
 	  stx9500u_wide_43, sizeof(stx9500u_wide_43) },
 	{ "tele S5KGN8", &sensors[3], s5kgn8_tele_init, sizeof(s5kgn8_tele_init), 4, 0, 1, 3, 32, 0x210, 0x2a,
 	  { 0x1c, 0x5c, 0 }, "L3I_E0", 4096, 2304, 3 /* BGGR (cam8c4 10:24, tentative) */, AE_SMIA, 0x0000, 0x08e8, 9233, 27699, 5548, 0xe1, 0x20, 0x200, 16, "S5KGN8", 0,
@@ -1925,8 +1964,8 @@ sensor_table(uint8_t address, const uint8_t *t, unsigned size)
 		bytes += t[o + 2];
 		o += 3u + t[o + 2];
 	}
-	say("sensor: table written: %u writes, %u bytes, %u not acknowledged; %u ms of its pauses; I2C half-bit %u us\n", writes,
-	    bytes, failed, paused, i2c_half_us);
+	say("sensor: table written: %u writes, %u bytes, %u not acknowledged; %u ms of its pauses; I2C half-bit %u ns\n", writes,
+	    bytes, failed, paused, i2c_half_ns ? i2c_half_ns : i2c_half_us * 1000);
 	return failed == 0;
 }
 
@@ -2383,10 +2422,16 @@ cam_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused
 	if (!cam_want) {
 		cam_want = true;
 		cam_fault = false;
+		/*
+		 * (2026-12-30) The opener names its sensor microseconds after open; do not inherit the
+		 * last session's choice (or start a stale sensor and then start the right one).
+		 */
+		cam_link_want = -1;
 		wakeup(&cam_want);
 		say("ios: /dev/hakios-camera opened: the stream starts\n");
 	}
 	lck_mtx_unlock(cam_mtx);
+	hakios_ssc_tof(true);
 	return 0;
 }
 
@@ -2397,10 +2442,13 @@ cam_dev_close(__unused dev_t dev, __unused int flags, __unused int type, __unuse
 	lck_mtx_lock(cam_mtx);
 	cam_want = false;
 	cam_user_ae = false;
+	cam_link_want = -1;
 	bzero(cam_readers, sizeof(cam_readers));
 	wakeup(&cam_want);
 	wakeup(&ready_seq);
 	lck_mtx_unlock(cam_mtx);
+	hakios_ssc_tof(false);
+	hakios_ssc_ois(false);
 	say("ios: /dev/hakios-camera closed: the stream stops\n");
 	return 0;
 }
@@ -2416,6 +2464,10 @@ cam_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 
 	lck_mtx_lock(cam_mtx);
 	rseq = cam_reader_seq(pid);
+	if ((ioflag & IO_NDELAY) && (ready_idx < 0 || (!header_only && ready_seq == *rseq))) {
+		lck_mtx_unlock(cam_mtx);
+		return EAGAIN;  /* (the HAL polls while it renders a lens-switch transition) */
+	}
 	while (!cam_fault && (ready_idx < 0 || (!header_only && ready_seq == *rseq))) {
 		if (msleep(&ready_seq, cam_mtx, PCATCH, "hakcam", &ts) != 0) {
 			break;
@@ -2612,12 +2664,60 @@ cam_dev_make(void)
  */
 #define TELE_LENS_POS_FAR       768u            /* (camera_device.c AF_FAR) */
 #define TELE_LENS_ADDR          0x3c
+/*
+ * (2026-12-31) The front and ultra-wide OV50M VCMs: a PD9302AB on each sensor's
+ * own bus, both at 7-bit address 0x0c.  HyperOS's i2c_write trace confirms the
+ * front on i2c-9 and the ultra-wide on i2c-8, both with slave address 0x0c.
+ * The earlier 0x18/0x3e values were not the actuator addresses (the front
+ * sequence reached an ACKing device, but the ultra-wide one never moved).
+ * The i2c trace also shows the register widths: 0x02, 0x06, 0x07 and 0x0A take
+ * one data byte; only position 0x03 takes two bytes, high byte first.  The
+ * stock init tables are front 0x06=0x80/0x07=0x5A/0x0A=0x00 and ultra-wide
+ * 0x06=0xC0/0x07=0x58/0x0A=0x01.  The front mapping below is the one that the
+ * front AF has used successfully; the ultra-wide endpoints are the range the
+ * stock camera actually commanded in its trace (467 far .. 537 near), not the
+ * previous 505..653 mapping.
+ */
+#define PD9302AB_FRONT_ADDR     0x0c
+#define PD9302AB_ULTRA_ADDR     0x0c
+#define PD9302AB_POS_FAR        768u
+#define PD9302AB_FRONT_FAR_DAC  436u
+#define PD9302AB_FRONT_NEAR_DAC 527u
+#define PD9302AB_ULTRA_FAR_DAC  467u
+#define PD9302AB_ULTRA_NEAR_DAC 537u
+/* (12-30) hw.sensors.tele_cal: the two GN8 factory focus points for the ToF pre-position. */
+SYSCTL_DECL(_hw_sensors);
+
+/*
+ * The PD9302AB addresses are fixed constants.  They are not writable at
+ * run time: a lens command must never be diverted to another chip on the
+ * bus (for example an EEPROM at the same address).
+ */
 
 static struct {
 	bool            ok;
 	uint32_t        far_dac, near_dac;      /* 14 bits */
+	uint32_t        far_mm, near_mm;        /* the distances those calibration points focus at (mm) */
 	uint8_t         ois_a[72], ois_b[180];  /* the chip's 0x1aa0 .. 0x1ae7 and 0x19ec .. 0x1a9f */
 } tele_cal;
+
+/*
+ * (2027-01-01) The EEPROM AF calibration of every module: its focus points, each a chart distance
+ * (mm) with the actuator DAC that focuses there, farthest first.  The front module has three
+ * points (15 cm, 2 m, 82 m); the other three have two.  These are the factory points the focus
+ * position mapping and the ToF pre-position use; userland reads them as hw.sensors.focus_cal.
+ */
+struct lens_af_cal {
+	bool            ok;
+	uint8_t         addr;
+	unsigned        points;
+	uint32_t        far_dac, near_dac;
+	uint32_t        far_mm, near_mm;
+	uint32_t        dist_mm[6];
+	uint32_t        dac[6];
+};
+static struct lens_af_cal lens_cal[4];
+
 
 static uint8_t
 lens_address(void)
@@ -2627,6 +2727,9 @@ lens_address(void)
 	(void)PE_parse_boot_argn("cam8_lens", &on, sizeof(on));
 	if (!on) {
 		return 0;
+	}
+	if (cur == &links[0] || cur == &links[1]) {
+		return cur == &links[0] ? PD9302AB_FRONT_ADDR : PD9302AB_ULTRA_ADDR;
 	}
 	if (cur == &links[2]) {
 		return 0x0c;
@@ -2750,7 +2853,8 @@ static const struct tele_ois_fw_section tele_ois_fw[] = {
 
 /*
  * (12-29) What the telephoto's module was calibrated at, out of its own EEPROM (a P24U128, 16-bit addresses), once a boot:
- *   0x29: how many focus points (2), then each one's distance in mm and DAC, 16 bits each, the high byte first;
+ *   0x29: how many focus points (2), then each one's chartDistanceCM (cm) and DAC, 16 bits each, high byte first
+ *         (the pairs are CAMX's ChiAFLensData: chartDistanceCM UINT32, DACValue INT16);
  *   0x390c .. 0x3953 and 0x396c .. 0x3a1f: the stabiliser's registers 0x1aa0 .. and 0x19ec ..
  * Nothing of another phone's is used instead: without it the telephoto stays as it was before, its lens left alone.
  */
@@ -2785,19 +2889,30 @@ all_the_same(const uint8_t *data, unsigned n)
 
 /* the focus points as the far and the near end's DACs; false if they are not two sensible ones */
 static bool
-tele_cal_focus(const uint8_t p[10], uint32_t *far_dac, uint32_t *near_dac)
+tele_cal_focus(const uint8_t p[10], uint32_t *far_dac, uint32_t *near_dac, uint32_t *far_mm,
+    uint32_t *near_mm)
 {
 	uint32_t v[5];
 
 	for (unsigned i = 0; i < 5; i++) {
 		v[i] = (uint32_t)p[2 * i] << 8 | p[2 * i + 1];
 	}
-	/* (the far one is 10 m; the wide's own EEPROM, which has 2 m there, is not taken for this one) */
+	/*
+	 * The EEPROM pairs are CAMX's ChiAFLensData: chartDistanceCM (centimetres!) and DACValue.  The
+	 * telephoto's far chart is 10000 cm (100 m, effectively infinity); the wide's own EEPROM, whose
+	 * far point is 2 m, has both points below 5000 cm and is not taken for this one.  The ToF and
+	 * the focus positions this driver reports work in millimetres, so convert cm x 10 here.
+	 */
 	if (v[0] != 2 || (v[1] < 5000) == (v[3] < 5000)) {
 		return false;
 	}
 	*near_dac = v[1] < v[3] ? v[2] : v[4];
 	*far_dac = v[1] < v[3] ? v[4] : v[2];
+	*near_mm = (v[1] < v[3] ? v[1] : v[3]) * 10u;
+	*far_mm = (v[1] < v[3] ? v[3] : v[1]) * 10u;
+	if (*near_mm == 0 || *far_mm <= *near_mm) {
+		return false;
+	}
 	return *near_dac <= 0x3fff && *far_dac < *near_dac && *near_dac - *far_dac >= TELE_LENS_POS_FAR;
 }
 
@@ -2813,7 +2928,8 @@ tele_cal_read(void)
 	for (unsigned i = 0; i < sizeof(addresses); i++) {
 		uint8_t a = addresses[i];
 
-		if (!eeprom_read(a, 0x29, p, sizeof(p)) || !tele_cal_focus(p, &tele_cal.far_dac, &tele_cal.near_dac)) {
+		if (!eeprom_read(a, 0x29, p, sizeof(p)) ||
+		    !tele_cal_focus(p, &tele_cal.far_dac, &tele_cal.near_dac, &tele_cal.far_mm, &tele_cal.near_mm)) {
 			continue;
 		}
 		if (!eeprom_read(a, 0x390c, tele_cal.ois_a, sizeof(tele_cal.ois_a)) ||
@@ -2821,12 +2937,689 @@ tele_cal_read(void)
 		    all_the_same(tele_cal.ois_a, sizeof(tele_cal.ois_a)) || all_the_same(tele_cal.ois_b, sizeof(tele_cal.ois_b))) {
 			continue;
 		}
+		lens_cal[3].ok = true;
+		lens_cal[3].addr = a;
+		lens_cal[3].points = 2;
+		lens_cal[3].far_dac = tele_cal.far_dac;
+		lens_cal[3].near_dac = tele_cal.near_dac;
+		lens_cal[3].far_mm = tele_cal.far_mm;
+		lens_cal[3].near_mm = tele_cal.near_mm;
+		lens_cal[3].dist_mm[0] = tele_cal.far_mm;
+		lens_cal[3].dist_mm[1] = tele_cal.near_mm;
+		lens_cal[3].dac[0] = tele_cal.far_dac;
+		lens_cal[3].dac[1] = tele_cal.near_dac;
 		tele_cal.ok = true;
-		say("lens: tele: calibration from the EEPROM at 0x%02x: DAC %u far, %u near\n", a, tele_cal.far_dac, tele_cal.near_dac);
+		say("lens: tele: calibration from the EEPROM at 0x%02x: DAC %u far (%u mm), %u near (%u mm)\n",
+		    a, tele_cal.far_dac, tele_cal.far_mm, tele_cal.near_dac, tele_cal.near_mm);
 		return true;
 	}
 	say("lens: tele: no calibration in an EEPROM: its focus stays off\n");
 	return false;
+}
+
+/*
+ * (2027-01-01) The other three modules' EEPROMs share the GN8's layout: block 1 has its valid flag at
+ * 0x27, its AF calibration data at 0x28..0x42 and checksum at 0x43.  The two focus points there are
+ * again chartDistanceCM (cm) and DACValue, 16 bits each, high byte first, after a 16-bit count (2) at
+ * 0x29.  The P24U128's I2C address differs per board: scan the usual 0x50..0x57 and the wide's 0x59.
+ * The data is read at lens start (before the stream), never while frames are flowing: the read of
+ * the AF block is a few tens of bytes, so it does not delay the start.
+ */
+static bool
+lens_af_parse(const uint8_t p[29], uint32_t max_dac, unsigned *points, uint32_t *far_dac,
+    uint32_t *near_dac, uint32_t *far_mm, uint32_t *near_mm, uint32_t *dist_mm, uint32_t *dacs)
+{
+	uint32_t sum = 0, c[6], d[6], n;
+
+	if (p[0] != 1) {
+		return false;
+	}
+	for (unsigned i = 1; i < 28; i++) {
+		sum += p[i];
+	}
+	if (sum % 0xff + 1 != p[28]) {
+		return false;
+	}
+	n = (uint32_t)p[2] << 8 | p[3];
+	if (n < 2 || n > 6) {
+		return false;
+	}
+	for (unsigned i = 0; i < n; i++) {
+		c[i] = (uint32_t)p[4 + 4 * i] << 8 | p[5 + 4 * i];
+		d[i] = (uint32_t)p[6 + 4 * i] << 8 | p[7 + 4 * i];
+		if (c[i] == 0 || d[i] > max_dac) {
+			return false;
+		}
+		/* further chart = smaller DAC; the points must be ordered by dioptres */
+		for (unsigned j = 0; j < i; j++) {
+			if (c[i] == c[j] || (c[i] > c[j]) != (d[i] < d[j])) {
+				return false;
+			}
+		}
+	}
+	/*
+	 * Farthest first: the EEPROM lists the front module's points from near to far, and the
+	 * focus positions and the ToF interpolation both expect far .. near.  Sort the points
+	 * (with their DACs) here so that every module comes out in the same order.
+	 */
+	for (unsigned i = 0; i < n; i++) {
+		for (unsigned j = i + 1; j < n; j++) {
+			if (c[j] > c[i]) {
+				uint32_t t = c[i];
+
+				c[i] = c[j];
+				c[j] = t;
+				t = d[i];
+				d[i] = d[j];
+				d[j] = t;
+			}
+		}
+	}
+	if (c[0] < 50 || c[n - 1] < 2) {
+		return false;
+	}
+	if (d[n - 1] <= d[0] || d[n - 1] - d[0] < 20) {
+		return false;
+	}
+	*points = n;
+	*far_mm = c[0] * 10u;
+	*near_mm = c[n - 1] * 10u;
+	*far_dac = d[0];
+	*near_dac = d[n - 1];
+	for (unsigned i = 0; i < n; i++) {
+		dist_mm[i] = c[i] * 10u;
+		dacs[i] = d[i];
+	}
+	return true;
+}
+
+
+static bool
+lens_cal_read(void)
+{
+	static const uint8_t addresses[] = { 0x51, 0x50, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59 };
+	unsigned idx;
+	uint8_t p[29];
+	uint32_t max_dac;
+	bool said_bad = false;
+
+	if (cur == &links[3]) {
+		return lens_cal[3].ok;
+	}
+	idx = (unsigned)(cur - links);
+	if (idx >= 4) {
+		return false;
+	}
+	if (lens_cal[idx].ok) {
+		return true;
+	}
+	max_dac = cur == &links[2] ? 4095u : 1023u;
+	for (unsigned i = 0; i < sizeof(addresses); i++) {
+		uint8_t a = addresses[i];
+
+		if (!eeprom_read(a, 0x27, p, sizeof(p)) || all_the_same(p, sizeof(p))) {
+			continue;
+		}
+		unsigned points = 0;
+
+		if (lens_af_parse(p, max_dac, &points, &lens_cal[idx].far_dac, &lens_cal[idx].near_dac,
+		    &lens_cal[idx].far_mm, &lens_cal[idx].near_mm, lens_cal[idx].dist_mm,
+		    lens_cal[idx].dac)) {
+			lens_cal[idx].ok = true;
+			lens_cal[idx].addr = a;
+			lens_cal[idx].points = points;
+			say("lens: %s: AF calibration from the EEPROM at 0x%02x (%u points): far %u cm (DAC %u), near %u cm (DAC %u)\n",
+			    cur->name, a, points, lens_cal[idx].far_mm / 10u, lens_cal[idx].far_dac,
+			    lens_cal[idx].near_mm / 10u, lens_cal[idx].near_dac);
+			return true;
+		}
+		if (!said_bad) {
+			char hex[3 * sizeof(p) + 1];
+			char *h = hex;
+
+			said_bad = true;
+			for (unsigned k = 0; k < sizeof(p); k++) {
+				h += snprintf(h, 4, " %02x", p[k]);
+			}
+			say("lens: %s: EEPROM 0x%02x has no valid AF block (flag %u, checksum %u)\n",
+			    cur->name, a, p[0], p[28]);
+			say("lens: %s: EEPROM block%s\n", cur->name, hex);
+		}
+	}
+	say("lens: %s: no AF calibration in an EEPROM: the built-in focus range stays\n", cur->name);
+	return false;
+}
+
+
+/*
+ * (12-30) the GN8's two focus points, for the ToF pre-position: { far chart distance (mm), near chart
+ * distance (mm), far DAC, near DAC }.  Userland's focus position 0 is the far point and 768 the near
+ * one (tele_lens_dac()), so the reciprocal-distance interpolation needs exactly these four numbers.
+ */
+static int
+tele_cal_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char text[96];
+
+	if (!tele_cal.ok) {
+		return ENOENT;
+	}
+	snprintf(text, sizeof(text), "%u %u %u %u", tele_cal.far_mm, tele_cal.near_mm, tele_cal.far_dac,
+	    tele_cal.near_dac);
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+
+SYSCTL_PROC(_hw_sensors, OID_AUTO, tele_cal, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL,
+    0, tele_cal_sysctl, "A", "the telephoto's focus calibration: far chart distance (mm), near chart distance (mm), "
+    "far DAC, near DAC");
+
+/*
+ * (2027-01-01) hw.sensors.focus_cal: the streaming lens's EEPROM AF calibration, one line of decimal
+ * numbers: "<sensor> <points> <chartDistanceMM> <DAC> ...", the farthest point first.  The camera
+ * userland turns a ToF range into a focus position with the same 1/distance interpolation over
+ * these points that the DAC mapping uses (tof_position()), and checks the sensor number against
+ * the frame's.  The front module's third point (82 m) is part of the list it reports; the front
+ * has no ToF, so it is informational there.
+ */
+static int
+focus_cal_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	static char text[192];
+	unsigned idx;
+	int n;
+
+	if (cur != &links[0] && cur != &links[1] && cur != &links[2] && cur != &links[3]) {
+		return ENOENT;
+	}
+	idx = (unsigned)(cur - links);
+	if (!lens_cal[idx].ok || lens_cal[idx].points < 2) {
+		return ENOENT;
+	}
+	n = snprintf(text, sizeof(text), "%u %u", cur->ios, lens_cal[idx].points);
+	for (unsigned i = 0; i < lens_cal[idx].points; i++) {
+		if (n < 0 || n >= (int)sizeof(text)) {
+			return EOVERFLOW;
+		}
+		n += snprintf(text + n, sizeof(text) - (size_t)n, " %u %u", lens_cal[idx].dist_mm[i],
+		    lens_cal[idx].dac[i]);
+	}
+	if (n < 0 || n >= (int)sizeof(text)) {
+		return EOVERFLOW;
+	}
+	return SYSCTL_OUT(req, text, (unsigned)n + 1);
+}
+
+SYSCTL_PROC(_hw_sensors, OID_AUTO, focus_cal, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL,
+    0, focus_cal_sysctl, "A", "the streaming lens's EEPROM AF calibration: sensor, point count, then each point's "
+    "chart distance (mm) and DAC, farthest first");
+
+/* the DAC at which `mm` focuses, by 1/distance interpolation over the EEPROM points (clamped to the ends) */
+static bool
+lens_cal_dac_at(unsigned idx, uint32_t mm, uint32_t *dac_out)
+{
+	const struct lens_af_cal *c = &lens_cal[idx];
+	uint64_t d;
+
+	if (!c->ok || c->points < 2 || mm == 0) {
+		return false;
+	}
+	d = 1000000ull / mm;
+	if (d <= 1000000ull / c->dist_mm[0]) {
+		*dac_out = c->dac[0];
+		return true;
+	}
+	if (d >= 1000000ull / c->dist_mm[c->points - 1]) {
+		*dac_out = c->dac[c->points - 1];
+		return true;
+	}
+	for (unsigned i = 0; i + 1 < c->points; i++) {
+		uint64_t da = 1000000ull / c->dist_mm[i];
+		uint64_t db = 1000000ull / c->dist_mm[i + 1];
+
+		if (d <= db) {
+			*dac_out = (uint32_t)(c->dac[i] +
+			    ((uint64_t)(c->dac[i + 1] - c->dac[i]) * (d - da)) / (db - da));
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * The initial focus position: userland's position 0..768 runs linearly over the DAC range far .. near
+ * (the same mapping the focus moves use).  The EEPROM calibration gives the position of a typical
+ * subject for each module: 60 cm for the front camera and 1 m for the wide and ultra-wide modules,
+ * 1.5 m for the telephoto.  Without calibration the old fixed 350 remains.
+ */
+static uint32_t
+lens_default_start(void)
+{
+	unsigned idx;
+	uint32_t mm, dac, range;
+
+	if (cur != &links[0] && cur != &links[1] && cur != &links[2] && cur != &links[3]) {
+		return LENS_START;
+	}
+	idx = (unsigned)(cur - links);
+	if (!lens_cal[idx].ok || lens_cal[idx].near_dac <= lens_cal[idx].far_dac) {
+		return LENS_START;
+	}
+	mm = idx == 0 ? 600u : idx == 1 ? 1000u : idx == 2 ? 1000u : 1500u;
+	if (!lens_cal_dac_at(idx, mm, &dac)) {
+		return LENS_START;
+	}
+	if (dac <= lens_cal[idx].far_dac) {
+		return 16u;
+	}
+	if (dac >= lens_cal[idx].near_dac) {
+		return 768u;
+	}
+	range = lens_cal[idx].near_dac - lens_cal[idx].far_dac;
+	{
+		uint64_t pos = ((uint64_t)(dac - lens_cal[idx].far_dac) * 768u + range / 2) / range;
+
+		return pos < 16u ? 16u : pos > 768u ? 768u : (uint32_t)pos;
+	}
+}
+
+
+/*
+ * (2027-01-01) The four modules' per-unit lens shading calibration, read once per boot when their lens starts.
+ * It is the same block in all four EEPROMs: valid flag 0x60, data 0x61..0x74c, checksum 0x74d; a 4-byte header
+ * 01 55 00 00 and 884 big-endian 16-bit values, R/Gr/Gb/B interleaved for each cell of a 17 x 13 grid.  The value
+ * is the module's relative sensitivity in 0..1023 (centre 1023, corners lower: about 130-150 front/ultra,
+ * 170-190 wide, 420-460 tele), so the gain the ISP applies is 1023 / value.  hw.sensors.lsc_cal gives the
+ * streaming lens's sensor number and the 1772-byte block as hex to the camera's userland, which applies it
+ * instead of the tuning's nominal lens shading (isp_tune()).
+ */
+#define LSC_BLOCK_OFF           0x61u
+#define LSC_BLOCK_LEN           1772u
+static uint8_t lens_lsc[4][LSC_BLOCK_LEN];
+static bool lens_lsc_ok[4];
+
+static bool
+lens_lsc_read(void)
+{
+	static const uint8_t addresses[] = { 0x51, 0x50, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59 };
+	unsigned idx;
+
+	if (cur != &links[0] && cur != &links[1] && cur != &links[2] && cur != &links[3]) {
+		return false;
+	}
+	idx = (unsigned)(cur - links);
+	if (lens_lsc_ok[idx]) {
+		return true;
+	}
+	for (unsigned i = 0; i < sizeof(addresses); i++) {
+		uint8_t a = addresses[i], flag = 0, ck = 0;
+		uint32_t sum = 0;
+
+		if (!eeprom_read(a, 0x60, &flag, 1) || flag != 1) {
+			continue;
+		}
+		if (!eeprom_read(a, LSC_BLOCK_OFF, lens_lsc[idx], LSC_BLOCK_LEN) ||
+		    !eeprom_read(a, 0x74d, &ck, 1)) {
+			continue;
+		}
+		if (lens_lsc[idx][0] != 0x01 || lens_lsc[idx][1] != 0x55) {
+			continue;
+		}
+		for (unsigned k = 0; k < LSC_BLOCK_LEN; k++) {
+			sum += lens_lsc[idx][k];
+		}
+		if (sum % 0xff + 1 != ck) {
+			continue;
+		}
+		OSMemoryBarrier();
+		lens_lsc_ok[idx] = true;
+		{
+			const uint8_t *p = lens_lsc[idx] + 4;
+			uint32_t centre_r = (uint32_t)p[2 * (4 * 110)] << 8 | p[2 * (4 * 110) + 1];
+			uint32_t corner_r = (uint32_t)p[0] << 8 | p[1];
+
+			say("lens: %s: lens shading from the EEPROM at 0x%02x: 884 values (R centre %u, corner %u)\n",
+			    cur->name, a, centre_r, corner_r);
+		}
+		return true;
+	}
+	say("lens: %s: no lens shading in an EEPROM: the tuning's shading stays\n", cur->name);
+	return false;
+}
+
+static int
+lsc_cal_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	static char text[2 * LSC_BLOCK_LEN + 16];
+	unsigned idx;
+	int n;
+
+	if (cur != &links[0] && cur != &links[1] && cur != &links[2] && cur != &links[3]) {
+		return ENOENT;
+	}
+	idx = (unsigned)(cur - links);
+	if (!lens_lsc_ok[idx]) {
+		return ENOENT;
+	}
+	n = snprintf(text, sizeof(text), "%u ", cur->ios);
+	for (unsigned i = 0; i < LSC_BLOCK_LEN; i++) {
+		static const char hexd[] = "0123456789abcdef";
+
+		text[n++] = hexd[lens_lsc[idx][i] >> 4];
+		text[n++] = hexd[lens_lsc[idx][i] & 15];
+	}
+	text[n] = 0;
+	return SYSCTL_OUT(req, text, (unsigned)n + 1);
+}
+
+SYSCTL_PROC(_hw_sensors, OID_AUTO, lsc_cal, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL,
+    0, lsc_cal_sysctl, "A", "the streaming lens's EEPROM lens-shading block: sensor number and 1772 bytes as hex");
+
+/*
+ * (2027-01-01) The modules' WBInfo calibration, read once per boot when their lens starts.  All four of this
+ * phone's ofilm modules use the same EEPROM block: valid flag 0x47, data 0x48..0x50, checksum 0x51 = sum(data)
+ * % 255 + 1.  Their sensor-module files give wbInfoOffset 0x4b and wbqValue 0x400: the three big-endian
+ * 16-bit values at 0x4b..0x50 are Q10 module white-balance figures.  HyperOS also needs the tuning project's
+ * golden-module WB data, so hw.sensors.wb_cal publishes the module calibration rather than pretending these
+ * three values are final AWB gains.  (The alternate semco tele module puts wbInfoOffset at 0x56; this phone's
+ * EEPROM has the ofilm layout, with 0x4b valid and 0x56 erased.)
+ */
+#define WB_FLAG_OFF             0x47u
+#define WB_BLOCK_OFF            0x48u
+#define WB_BLOCK_LEN            9u
+#define WB_CHECKSUM_OFF         0x51u
+#define WB_INFO_OFF             0x4bu
+#define WB_Q_VALUE              0x400u
+static uint8_t lens_wb[4][WB_BLOCK_LEN];
+static bool lens_wb_ok[4];
+
+static bool
+lens_wb_read(void)
+{
+	static const uint8_t addresses[] = { 0x51, 0x50, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59 };
+	unsigned idx;
+
+	if (cur != &links[0] && cur != &links[1] && cur != &links[2] && cur != &links[3]) {
+		return false;
+	}
+	idx = (unsigned)(cur - links);
+	if (lens_wb_ok[idx]) {
+		return true;
+	}
+	for (unsigned i = 0; i < sizeof(addresses); i++) {
+		uint8_t a = addresses[i], flag = 0, ck = 0;
+		uint32_t sum = 0, r, g, b;
+
+		if (!eeprom_read(a, WB_FLAG_OFF, &flag, 1) || flag != 1) {
+			continue;
+		}
+		if (!eeprom_read(a, WB_BLOCK_OFF, lens_wb[idx], WB_BLOCK_LEN) ||
+		    !eeprom_read(a, WB_CHECKSUM_OFF, &ck, 1)) {
+			continue;
+		}
+		for (unsigned k = 0; k < WB_BLOCK_LEN; k++) {
+			sum += lens_wb[idx][k];
+		}
+		if (sum % 0xff + 1 != ck) {
+			continue;
+		}
+		r = (uint32_t)lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF] << 8 |
+		    lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF + 1];
+		g = (uint32_t)lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF + 2] << 8 |
+		    lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF + 3];
+		b = (uint32_t)lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF + 4] << 8 |
+		    lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF + 5];
+		if (r == 0 || g == 0 || b == 0 || r > 4 * WB_Q_VALUE || g > 4 * WB_Q_VALUE || b > 4 * WB_Q_VALUE) {
+			continue;
+		}
+		OSMemoryBarrier();
+		lens_wb_ok[idx] = true;
+		say("lens: %s: WBInfo from the EEPROM at 0x%02x: R %u G %u B %u (Q10, wbq %u, checksum %u)\n",
+		    cur->name, a, r, g, b, WB_Q_VALUE, ck);
+		return true;
+	}
+	say("lens: %s: no WBInfo calibration in an EEPROM\n", cur->name);
+	return false;
+}
+
+static int
+wb_cal_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	static char text[128];
+	unsigned idx, r, g, b;
+	int n;
+
+	if (cur != &links[0] && cur != &links[1] && cur != &links[2] && cur != &links[3]) {
+		return ENOENT;
+	}
+	idx = (unsigned)(cur - links);
+	if (!lens_wb_ok[idx]) {
+		return ENOENT;
+	}
+	r = (uint32_t)lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF] << 8 |
+	    lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF + 1];
+	g = (uint32_t)lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF + 2] << 8 |
+	    lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF + 3];
+	b = (uint32_t)lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF + 4] << 8 |
+	    lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF + 5];
+	n = snprintf(text, sizeof(text), "%u %u %u %u %u ", cur->ios, r, g, b, WB_Q_VALUE);
+	for (unsigned i = 0; i < WB_BLOCK_LEN; i++) {
+		static const char hexd[] = "0123456789abcdef";
+
+		text[n++] = hexd[lens_wb[idx][i] >> 4];
+		text[n++] = hexd[lens_wb[idx][i] & 15];
+	}
+	text[n] = 0;
+	return SYSCTL_OUT(req, text, (unsigned)n + 1);
+}
+
+SYSCTL_PROC(_hw_sensors, OID_AUTO, wb_cal, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL,
+    0, wb_cal_sysctl, "A", "the streaming lens's EEPROM WBInfo calibration: sensor, R, G, B Q10 values, wbqValue and the 9-byte block as hex");
+
+/*
+ * (2027-01-01) hw.sensors.eeprom_diag: a root-only diagnostic reader for the EEPROM calibration work
+ * (AWB/LSC/PDAF blocks, module data).  It queues accesses to the camera buses, which the streaming
+ * thread bit-bangs without a lock, so it has no CTLFLAG_ANYBODY: only root may read or write it.
+ * A sysctl WRITE only queues a request, "<address> <offset> <length>" (hex,
+ * length up to 1024 bytes), which the streaming thread carries out in 64-byte pieces between frames.
+ * A READ returns "none", "busy", or "ok <address> <offset> <length> <hex bytes>" / "err ..." with the
+ * request's three numbers.  The address is the EEPROM's 7-bit I2C address; the request runs on the lens
+ * that was streaming when it was written.  Offsets are 16-bit EEPROM addresses (the P24U128B has 16 KB).
+ */
+#define EEPROM_DIAG_MAX          1024u
+#define EEPROM_DIAG_CHUNK        64u
+static volatile uint32_t eeprom_req_seq, eeprom_done_seq, eeprom_run_seq;
+static volatile uint8_t eeprom_req_addr;
+static uint8_t eeprom_req_lens, eeprom_diag_lens, eeprom_diag_addr;
+static volatile uint16_t eeprom_req_off, eeprom_req_len;
+static uint16_t eeprom_diag_off, eeprom_diag_len, eeprom_run_pos;
+static volatile bool eeprom_run_bad, eeprom_diag_ok;
+static uint8_t eeprom_diag_buf[EEPROM_DIAG_MAX];
+static char eeprom_diag_text[EEPROM_DIAG_MAX * 2 + 80];
+
+static bool
+eeprom_diag_hex(const char **sp, uint32_t *out)
+{
+	const char *p = *sp;
+	uint32_t v = 0;
+	unsigned digits = 0;
+
+	while (*p == ' ' || *p == '\t') {
+		p++;
+	}
+	if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+		p += 2;
+	}
+	for (;;) {
+		unsigned d;
+		char c = *p;
+
+		if (c >= '0' && c <= '9') {
+			d = (unsigned)(c - '0');
+		} else if (c >= 'a' && c <= 'f') {
+			d = (unsigned)(c - 'a' + 10);
+		} else if (c >= 'A' && c <= 'F') {
+			d = (unsigned)(c - 'A' + 10);
+		} else {
+			break;
+		}
+		if (++digits > 8) {
+			return false;
+		}
+		v = (v << 4) | d;
+		p++;
+	}
+	if (digits == 0) {
+		return false;
+	}
+	*sp = p;
+	*out = v;
+	return true;
+}
+
+static int
+eeprom_diag_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char cmd[64];
+	int error;
+
+	/*
+	 * Root only for reading as well as writing: the sysctl core's CTLFLAG_ANYBODY check
+	 * only covers writes, and a read can carry the EEPROM's calibration bytes.
+	 */
+	if (req->p != NULL && kauth_cred_getuid(kauth_cred_get()) != 0) {
+		return EPERM;
+	}
+	if (req->newptr != USER_ADDR_NULL) {
+		uint32_t addr, off, len;
+		const char *p;
+
+		if (req->newlen == 0 || req->newlen >= sizeof(cmd)) {
+			return EINVAL;
+		}
+		error = SYSCTL_IN(req, cmd, req->newlen);
+		if (error != 0) {
+			return error;
+		}
+		cmd[req->newlen] = 0;
+		p = cmd;
+		if (!eeprom_diag_hex(&p, &addr) || !eeprom_diag_hex(&p, &off) || !eeprom_diag_hex(&p, &len)) {
+			return EINVAL;
+		}
+		while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+			p++;
+		}
+		if (*p != 0) {
+			return EINVAL;
+		}
+		if (addr < 0x50 || addr > 0x5f || len == 0 || len > EEPROM_DIAG_MAX || off + len > 0x4000) {
+			return EINVAL;
+		}
+		if (eeprom_req_seq != eeprom_done_seq) {
+			return EBUSY;
+		}
+		if (cur != &links[0] && cur != &links[1] && cur != &links[2] && cur != &links[3]) {
+			return ENODEV;
+		}
+		eeprom_req_addr = (uint8_t)addr;
+		eeprom_req_off = (uint16_t)off;
+		eeprom_req_len = (uint16_t)len;
+		eeprom_req_lens = (uint8_t)(cur - links);
+		OSMemoryBarrier();
+		eeprom_req_seq = eeprom_req_seq + 1;
+		return 0;
+	}
+	if (eeprom_req_seq == 0) {
+		return SYSCTL_OUT(req, "none", 5);
+	}
+	if (eeprom_req_seq != eeprom_done_seq) {
+		return SYSCTL_OUT(req, "busy", 5);
+	}
+	OSMemoryBarrier();
+	{
+		int n = snprintf(eeprom_diag_text, sizeof(eeprom_diag_text), "%s %02x %04x %u ",
+		    eeprom_diag_ok ? "ok" : "err", eeprom_diag_addr, eeprom_diag_off, eeprom_diag_len);
+		char *o = eeprom_diag_text + n;
+
+		if (eeprom_diag_ok) {
+			static const char digits[] = "0123456789abcdef";
+
+			for (unsigned i = 0; i < eeprom_diag_len; i++) {
+				*o++ = digits[eeprom_diag_buf[i] >> 4];
+				*o++ = digits[eeprom_diag_buf[i] & 15];
+			}
+		}
+		*o = 0;
+		return SYSCTL_OUT(req, eeprom_diag_text, (unsigned)(o - eeprom_diag_text) + 1);
+	}
+}
+
+SYSCTL_PROC(_hw_sensors, OID_AUTO, eeprom_diag, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL,
+    0, eeprom_diag_sysctl, "A", "root-only diagnostic EEPROM reader on the streaming lens: write \"address offset length\" in hex (length up to 1024), read for \"busy\" or \"ok|err address offset length hex\"");
+
+static void
+eeprom_diag_service(void)
+{
+	uint32_t seq = eeprom_req_seq;
+
+	OSMemoryBarrier();
+	if (seq == eeprom_done_seq) {
+		return;
+	}
+	if (seq != eeprom_run_seq) {
+		eeprom_run_seq = seq;
+		eeprom_run_pos = 0;
+		eeprom_run_bad = false;
+		eeprom_diag_addr = eeprom_req_addr;
+		eeprom_diag_off = eeprom_req_off;
+		eeprom_diag_len = eeprom_req_len;
+		eeprom_diag_lens = eeprom_req_lens;
+		if (eeprom_diag_lens != (uint8_t)(cur - links)) {
+			eeprom_run_bad = true;
+		}
+	}
+	if (!eeprom_run_bad && eeprom_run_pos < eeprom_diag_len) {
+		unsigned n = eeprom_diag_len - eeprom_run_pos;
+
+		if (n > EEPROM_DIAG_CHUNK) {
+			n = EEPROM_DIAG_CHUNK;
+		}
+		if (!eeprom_read(eeprom_diag_addr, (uint16_t)(eeprom_diag_off + eeprom_run_pos),
+		    eeprom_diag_buf + eeprom_run_pos, n)) {
+			eeprom_run_bad = true;
+		} else {
+			eeprom_run_pos = (uint16_t)(eeprom_run_pos + n);
+		}
+	}
+	if (eeprom_run_bad || eeprom_run_pos >= eeprom_diag_len) {
+		eeprom_diag_ok = !eeprom_run_bad;
+		OSMemoryBarrier();
+		eeprom_done_seq = seq;
+		say("lens: EEPROM diag %s: 0x%02x + 0x%04x, %u bytes\n", eeprom_diag_ok ? "read" : "FAILED",
+		    eeprom_diag_addr, eeprom_diag_off, eeprom_diag_len);
+	}
+}
+
+static void
+eeprom_diag_abort(void)
+{
+	uint32_t seq = eeprom_req_seq;
+
+	OSMemoryBarrier();
+	if (seq == eeprom_done_seq) {
+		return;
+	}
+	eeprom_diag_ok = false;
+	eeprom_diag_addr = eeprom_req_addr;
+	eeprom_diag_off = eeprom_req_off;
+	eeprom_diag_len = eeprom_req_len;
+	eeprom_diag_lens = eeprom_req_lens;
+	OSMemoryBarrier();
+	eeprom_done_seq = seq;
 }
 
 static bool
@@ -3286,15 +4079,184 @@ tele_lens_move(uint32_t dac, bool at_start, uint16_t mode)
 	return true;
 }
 
+/* the PD9302AB's DAC for userland's position 0 (far) .. 768 (near), by MI_AFCali's endpoints */
+static uint32_t
+pd9302ab_dac(uint32_t pos)
+{
+	uint32_t far, near;
+	unsigned idx = cur == &links[0] ? 0 : 1;
+
+	if (lens_cal[idx].ok) {
+		far = lens_cal[idx].far_dac;
+		near = lens_cal[idx].near_dac;
+	} else if (cur == &links[0]) {
+		far = PD9302AB_FRONT_FAR_DAC;
+		near = PD9302AB_FRONT_NEAR_DAC;
+	} else {
+		far = PD9302AB_ULTRA_FAR_DAC;
+		near = PD9302AB_ULTRA_NEAR_DAC;
+	}
+	if (pos > PD9302AB_POS_FAR) {
+		pos = PD9302AB_POS_FAR;
+	}
+	return far + ((near - far) * pos + PD9302AB_POS_FAR / 2) / PD9302AB_POS_FAR;
+}
+
+/*
+ * HyperOS's i2c_write trace gives the PD9302AB protocol.  The configuration
+ * registers 0x02, 0x06, 0x07 and 0x0A take one data byte; only the 16-bit
+ * position at 0x03 takes two bytes, high byte first.  The stock front and
+ * ultra-wide traces differ in their power-on tables and how often they send
+ * them:
+ *   front: 0x06=0x0080, 0x07=0x005A, 0x0A=0x0000, table twice, position
+ *          after the second table;
+ *   ultra: 0x06=0x00C0, 0x07=0x0058, 0x0A=0x0001, table once, position about
+ *          2.4 ms later.
+ * Both use the 0x02=1, 0, 2 prefix.  Every following focus move writes only
+ * the position at 0x03.  The previous code wrote the configuration values as
+ * 16-bit data (two bytes into one-byte registers) and repeated the whole table
+ * on every move; that is what kept the ultra-wide lens still.
+ */
+static bool
+pd9302ab_reg8(uint8_t reg, uint8_t value)
+{
+	bool a0, a1, a2;
+
+	i2c_start();
+	a0 = i2c_write((uint8_t)(lens_address() << 1));
+	a1 = a0 && i2c_write(reg);
+	a2 = a1 && i2c_write(value);
+	i2c_stop();
+	if (!(a0 && a1 && a2)) {
+		say("lens: PD9302AB %s: write 0x%02x = 0x%02x: ack addr=%d reg=%d data=%d\n",
+		    cur->name, reg, value, a0, a1, a2);
+		return false;
+	}
+	return true;
+}
+
+static bool
+pd9302ab_reg16(uint8_t reg, uint16_t value)
+{
+	bool a0, a1, a2, a3;
+
+	i2c_start();
+	a0 = i2c_write((uint8_t)(lens_address() << 1));
+	a1 = a0 && i2c_write(reg);
+	a2 = a1 && i2c_write((uint8_t)(value >> 8));
+	a3 = a2 && i2c_write((uint8_t)value);
+	i2c_stop();
+	if (!(a0 && a1 && a2 && a3)) {
+		say("lens: PD9302AB %s: write 0x%02x = 0x%04x: ack addr=%d reg=%d high=%d low=%d\n",
+		    cur->name, reg, value, a0, a1, a2, a3);
+		return false;
+	}
+	return true;
+}
+
+static bool
+pd9302ab_config(void)
+{
+	uint8_t current, p7, p10;
+	bool ok = true;
+
+	if (cur == &links[0]) {
+		current = 0x80;
+		p7 = 0x5a;
+		p10 = 0x00;
+	} else {
+		current = 0xc0;
+		p7 = 0x58;
+		p10 = 0x01;
+	}
+	ok = ok && pd9302ab_reg8(0x02, 0x01);
+	ok = ok && pd9302ab_reg8(0x02, 0x00);
+	ok = ok && pd9302ab_reg8(0x02, 0x02);
+	ok = ok && pd9302ab_reg8(0x06, current);
+	ok = ok && pd9302ab_reg8(0x07, p7);
+	ok = ok && pd9302ab_reg8(0x0a, p10);
+	return ok;
+}
+
+static bool
+pd9302ab_move(uint32_t pos)
+{
+	return pd9302ab_reg16(0x03, (uint16_t)pd9302ab_dac(pos));
+}
+
+static bool
+pd9302ab_start(uint32_t pos)
+{
+	uint32_t dac = pd9302ab_dac(pos);
+	bool ok;
+
+	ms(20);
+	say("lens: PD9302AB %s: init at %u kHz, addr 0x%02x\n", cur->name,
+	    500u / i2c_half_us, lens_address());
+	if (cur == &links[0]) {
+		ok = pd9302ab_config();
+		if (ok) {
+			ms(10);
+			ok = pd9302ab_config();
+		}
+	} else {
+		ok = pd9302ab_config();
+		if (ok) {
+			ms(3);
+		}
+	}
+	if (ok) {
+		ok = pd9302ab_move(pos);
+	}
+	if (ok) {
+		say("lens: PD9302AB %s awake, at %u (DAC %u)\n", cur->name, pos, dac);
+	}
+	return ok;
+}
+
 /* the lens woken and walked (steps of 100 codes, 2 ms apart: no knock) from its rest to `pos' */
+/*
+ * (2027-01-01) The wide AK7316's code for userland position 0 (far) .. 768 (the near calibration
+ * point), from its EEPROM: 433 at 2000 cm and 3671 at 10 cm on this module.  Without the EEPROM
+ * the old fixed mapping (LENS_BASE + 3 x position) remains.  The code is the 12-bit actuator code.
+ */
+#define WIDE_LENS_POS_FAR       768u
+static uint32_t
+lens_code_at(uint32_t pos)
+{
+	if (cur == &links[2] && lens_cal[2].ok) {
+		if (pos > WIDE_LENS_POS_FAR) {
+			pos = WIDE_LENS_POS_FAR;
+		}
+		return lens_cal[2].far_dac + (lens_cal[2].near_dac - lens_cal[2].far_dac) * pos / WIDE_LENS_POS_FAR;
+	}
+	return LENS_BASE + 3 * pos;
+}
+
 static void
 lens_start(uint32_t pos)
 {
 	uint8_t wake = 0x00;
-	uint32_t to = LENS_BASE + 3 * pos, code = LENS_PARK;
+	uint32_t to, code = LENS_PARK;
 
 	lens_at = HAKIOS_CAMERA_NO_FOCUS;
 	if (lens_address() == 0) {
+		return;
+	}
+	/* (the AF calibration block of front/ultra/wide; the telephoto reads its own together with OIS) */
+	(void)lens_cal_read();
+	(void)lens_lsc_read();
+	(void)lens_wb_read();
+	if (pos == LENS_START) {
+		pos = lens_default_start();
+	}
+	to = lens_code_at(pos);
+	if (cur == &links[0] || cur == &links[1]) {
+		if (!pd9302ab_start(pos)) {
+			say("lens: PD9302AB %s refuses its init or position: no focus\n", cur->name);
+			return;
+		}
+		lens_at = pos;
 		return;
 	}
 	if (cur == &links[3]) {
@@ -3307,6 +4269,9 @@ lens_start(uint32_t pos)
 		}
 		if (!tele_cal_read()) {
 			return;
+		}
+		if (pos == LENS_START) {
+			pos = lens_default_start();
 		}
 		dac = tele_lens_dac(pos);
 		ok = tele_ois_init();
@@ -3381,7 +4346,13 @@ lens_stop(void)
 		say("lens: tele motor left to its sensor's power-down\n");
 		return;
 	}
-	for (code = LENS_BASE + 3 * lens_at; code != LENS_PARK;) {
+	if (cur == &links[0] || cur == &links[1]) {
+		/* (the PD9302AB has no park sequence of its own here: its VAF goes off with the sensor) */
+		lens_at = HAKIOS_CAMERA_NO_FOCUS;
+		say("lens: PD9302AB %s left to its sensor's power-down\n", cur->name);
+		return;
+	}
+	for (code = lens_code_at(lens_at); code != LENS_PARK;) {
 		code = code > LENS_PARK ? (code - LENS_PARK > 100 ? code - 100 : LENS_PARK) :
 		    (LENS_PARK - code > 100 ? code + 100 : LENS_PARK);
 		(void)lens_code(code);
@@ -3406,7 +4377,10 @@ sensor_stream(const struct sensor *s)
 	uint64_t t0 = mach_absolute_time(), tick, next_sec, next_export, last_change, last_done = 0, interval_sum = 0;
 	struct ae_state ae = { cur->vts, cur->exp, cur->gain };  /* the table's own starting values */
 	int writing = -1;
-	uint32_t line_ns = 33333333u / cur->vts, intervals = 0;  /* 30 fps until measured */
+	/* (the wide's table vts is now its 60 fps frame 3300: its 30 fps baseline is the 6600-line frame) */
+	uint32_t ref_vts = cur == &links[2] ? cur->vts * 2u : cur->vts;
+	uint32_t line_ns = 33333333u / ref_vts, intervals = 0;  /* 30 fps until measured */
+	bool ois = cur == &links[2];	/* the wide camera's AK7323 OIS manager */
 
 	(void)PE_parse_boot_argn("cam8_secs", &secs, sizeof(secs));
 	(void)PE_parse_boot_argn("cam8_every", &every, sizeof(every));
@@ -3426,6 +4400,9 @@ sensor_stream(const struct sensor *s)
 	ready_idx = -1;
 	if (cam_mtx != NULL) {
 		lck_mtx_unlock(cam_mtx);
+	}
+	if (ois) {
+		hakios_ssc_ois(true);
 	}
 	wm_queue(buf_iova8(1));
 	/* the lens was woken in sensor_run before stream on (run cam8d5, 12:05: woken here it cost the two queued buffers) */
@@ -3531,8 +4508,19 @@ sensor_stream(const struct sensor *s)
 					uint32_t want = cam_focus;
 
 					if (lens_at != HAKIOS_CAMERA_NO_FOCUS && want != HAKIOS_CAMERA_NO_FOCUS && want != lens_at) {
-						bool ok = cur == &links[3] ? tele_lens_move(tele_lens_dac(want), false, TELE_LENS_MODE) :
-						    lens_code(LENS_BASE + 3 * want);
+						bool ok;
+
+						if (cur == &links[3]) {
+							ok = tele_lens_move(tele_lens_dac(want), false, TELE_LENS_MODE);
+						} else if (cur == &links[0] || cur == &links[1]) {
+							ok = pd9302ab_move(want);
+							if (ok) {
+								say("lens: PD9302AB %s position %u -> DAC %u\n", cur->name, want,
+								    pd9302ab_dac(want));
+							}
+						} else {
+							ok = lens_code(lens_code_at(want));
+						}
 
 						if (!ok) {
 							say("lens: position %u NOT acknowledged\n", want);
@@ -3578,6 +4566,7 @@ sensor_stream(const struct sensor *s)
 					next_export = now + every * tick;
 				}
 			}
+			eeprom_diag_service();
 			writing = c;
 			last_change = now;
 		}
@@ -3601,7 +4590,11 @@ sensor_stream(const struct sensor *s)
 		}
 		us(300);
 	}
+	eeprom_diag_abort();
 	lens_stop();
+	if (ois) {
+		hakios_ssc_ois(false);
+	}
 	say("stream: end -- %u frames, %u overflows\n", frames, ovf);
 }
 
@@ -3965,6 +4958,21 @@ camera_thread(void *arg __unused, wait_result_t w __unused)
 							while (!cam_want) {
 								(void)msleep(&cam_want, cam_mtx, 0, "hakcamw", NULL);
 							}
+							/*
+							 * (2026-12-30) The iOS camera names its sensor about 18 us after open; wait for it
+							 * before choosing a default.  Without this the kernel woke first and powered up
+							 * the previous session's sensor (or the front), then the sensor actually wanted:
+							 * 3.6 s instead of 1.3 s for a wide open after using the telephoto.
+							 */
+							if (cam_link_want < 0) {
+								struct timespec grace = { 0, 50 * 1000 * 1000 };
+
+								(void)msleep(&cam_want, cam_mtx, 0, "hakcams", &grace);
+							}
+							if (!cam_want) {
+								lck_mtx_unlock(cam_mtx);
+								continue;
+							}
 							cur = &links[cam_link_want >= 0 ? cam_link_want : first_link];
 							cam_fault = false;
 							lck_mtx_unlock(cam_mtx);
@@ -4042,15 +5050,26 @@ hakios_cam8_init(void)
 		return;
 	}
 	(void)PE_parse_boot_argn("cam8_i2c_us", &i2c_half_us, sizeof(i2c_half_us));
+	(void)PE_parse_boot_argn("cam8_i2c_ns", &i2c_half_ns, sizeof(i2c_half_ns));
 	(void)PE_parse_boot_argn("cam8_diag", &cam_diag, sizeof(cam_diag));
-	if (i2c_half_us == 0 || i2c_half_us > 50) {
-		i2c_half_us = 5;
+	if (i2c_half_ns != 0) {
+		if (i2c_half_ns < 250) {
+			i2c_half_ns = 250;
+		} else if (i2c_half_ns > 50000) {
+			i2c_half_ns = 50000;
+		}
+		nanoseconds_to_absolutetime(i2c_half_ns, &i2c_half_ticks);
+	} else {
+		if (i2c_half_us == 0 || i2c_half_us > 50) {
+			i2c_half_us = 5;
+		}
+		nanoseconds_to_absolutetime((uint64_t)i2c_half_us * 1000, &i2c_half_ticks);
 	}
-	nanoseconds_to_absolutetime((uint64_t)i2c_half_us * 1000, &i2c_half_ticks);
 	(void)PE_parse_boot_argn("cam8_pause_max", &pause_max, sizeof(pause_max));
 	(void)PE_parse_boot_argn("cam8_43", &cam_43, sizeof(cam_43));
-	say("started by %s: level %u (I2C half-bit %u us = %llu ticks%s; table pauses %s)\n", by_cam8 ? "cam8=N" : "cam=5", level,
-	    i2c_half_us, i2c_half_ticks, cam_diag ? ", cam8_diag" : "", pause_max ? "capped" : "as traced");
+	say("started by %s: level %u (I2C half-bit %u ns = %llu ticks%s; table pauses %s)\n", by_cam8 ? "cam8=N" : "cam=5", level,
+	    i2c_half_ns ? i2c_half_ns : i2c_half_us * 1000, i2c_half_ticks, cam_diag ? ", cam8_diag" : "",
+	    pause_max ? "capped" : "as traced");
 	if (kernel_thread_start(camera_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}

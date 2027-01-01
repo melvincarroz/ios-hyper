@@ -4,7 +4,9 @@ the way the build reads it. Reads PULLED only; writes only OUT. BOARD=NAME (envi
 default) or pandora; BOARD below is that name.
 
   OUT/fw/              the small image's firmware (repository's firmware/BOARD/fw): Wi-Fi + its TME-L patch, the
-                       Wi-Fi address, the GPU's, Bluetooth's patch files and its settings made for this port (bt-make-nvm.py)
+                       Wi-Fi address, the GPU's, Bluetooth's patch files and its settings made for this port (bt-make-nvm.py),
+                       and the cameras' colour tuning (camera-*.isp, generated from HyperOS' com.qti.tuned.*.bin by
+                       components/camera/tools/camtuning_v6.py)
   OUT/fw-system/       the system image's /fw (darwin/tools/mkimage26.py MODEM_FW): the modem with its file systems,
                        the audio DSP, the IPA, Wi-Fi
   OUT/sensors/         the sensor hub's files (components/sensors/mkpack.py SRC) and OUT/sensors.pack
@@ -30,6 +32,12 @@ REPO = os.path.abspath(os.path.join(HERE, '../../..'))
 BOARD = os.environ.get('BOARD') or 'popsicle'
 if BOARD not in ('popsicle', 'pandora'):
     sys.exit(f'arrange-phone-files: BOARD={BOARD}: popsicle or pandora')
+CAMERA_TUNING = {
+    'front': ('ov50m', 'camera-ov50m-front.isp'),
+    'ultra': ('ov50m', 'camera-ov50m-ultra.isp'),
+    'wide': ('stx9500u', 'camera-stx9500u.isp'),
+    'tele': ('s5kgn8', 'camera-s5kgn8.isp'),
+}
 
 
 def check_device(root):
@@ -93,6 +101,41 @@ def copy(src, dst):
     os.chmod(dst, 0o644)
 
 
+def arrange_camera_tuning(p, fw):
+    """HyperOS' own V6 tuned blobs -> the RWCISP02 files camera_device.c reads from /hakios/fw."""
+    tuned = []
+    for rel in ('odm/lib64/camera', 'vendor/lib64/camera'):
+        directory = p.path(rel)
+        if not os.path.isdir(directory):
+            continue
+        for name in sorted(os.listdir(directory)):
+            path = os.path.join(directory, name)
+            if name.startswith('com.qti.tuned.') and name.endswith('.bin') and not os.path.islink(path):
+                tuned.append(path)
+    if not tuned:
+        print('arrange-phone-files: camera colour tuning: no com.qti.tuned.*.bin (pull-phone.sh copies them)')
+        return
+    done, missing = [], []
+    for role, (sensor, output) in CAMERA_TUNING.items():
+        candidates = [f for f in tuned if f'_{role}_' in os.path.basename(f).lower() and sensor in os.path.basename(f).lower()]
+        if not candidates:
+            missing.append(role)
+            continue
+        # Ofilm and the other module maker give the same tuning for this phone; prefer Ofilm deterministically.
+        candidates.sort(key=lambda f: (0 if '_ofilm_' in os.path.basename(f).lower() else 1, f))
+        dest = os.path.join(fw, output)
+        r = subprocess.run([sys.executable, '-I', os.path.join(REPO, 'components/camera/tools/camtuning_v6.py'),
+                            '--camera', role, candidates[0], dest], capture_output=True, text=True)
+        if r.returncode:
+            die(f'camera colour tuning for {role} did not come out of {candidates[0]}:\n{r.stdout}{r.stderr}')
+        done.append(output)
+    if done:
+        print(f'arrange-phone-files: camera colour tuning: {len(done)} files into fw/ ({", ".join(done)})')
+    if missing:
+        print(f'arrange-phone-files: camera colour tuning: missing for {", ".join(missing)} '
+              '(no matching V6 tuned blob in the pull)')
+
+
 def main():
     if len(sys.argv) != 3:
         die('usage: arrange-phone-files.py PULLED OUT')
@@ -144,6 +187,9 @@ def main():
     subprocess.run([sys.executable, '-I', os.path.join(HERE, 'bt-make-nvm.py'), nvm, os.path.join(fw, 'gngbtnv20.p3e')],
                    check=True, stdout=subprocess.DEVNULL)
     shutil.rmtree(nvm)
+
+    # --- the cameras' colour tuning, made from the HyperOS tuned blobs pulled from the phone
+    arrange_camera_tuning(p, fw)
 
     # --- the system image's /fw
     sfw = os.path.join(out, 'fw-system')

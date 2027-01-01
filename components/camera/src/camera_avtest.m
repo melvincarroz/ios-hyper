@@ -24,6 +24,9 @@ main(void)
 		for (AVCaptureDevice *d in devices) {
 			printf("camera_avtest:   %s (%s), position %ld, %lu formats\n", d.localizedName.UTF8String, d.uniqueID.UTF8String,
 			    (long)d.position, (unsigned long)d.formats.count);
+			printf("camera_avtest:     flash has=%d available=%d on_supported=%d auto_supported=%d; torch has=%d available=%d\n",
+			    (int)d.hasFlash, (int)d.isFlashAvailable, (int)[d isFlashModeSupported:AVCaptureFlashModeOn],
+			    (int)[d isFlashModeSupported:AVCaptureFlashModeAuto], (int)d.hasTorch, (int)d.isTorchAvailable);
 		}
 		AVCaptureDevice *device = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
 		if (device == nil) {

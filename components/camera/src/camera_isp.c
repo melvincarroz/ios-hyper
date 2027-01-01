@@ -20,6 +20,7 @@ _Static_assert(GISP_LSC_W == LSC_W && GISP_LSC_H == LSC_H, "the GPU's lens shadi
 
 #define WHITE          959             /* 1023 less the black level of 64 */
 #define LUT_WHITE       3836            /* WHITE in the gamma table's steps */
+#define AE_WARMUP       5               /* first frames after a sensor start can be black/transitional */
 
 void
 isp_init(struct isp *isp)
@@ -27,6 +28,7 @@ isp_init(struct isp *isp)
 	memset(isp, 0, sizeof(*isp));
 	isp->wb[0] = isp->wb[1] = isp->wb[2] = 1;
 	isp->digital = 1;
+	isp->digital_max = 4;
 	isp->zoom = 1;
 	for (int i = 0; i < 3; i++) {
 		isp->ccm[i][i] = 1;
@@ -144,6 +146,7 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 {
 	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
 	double sum[3] = { 0, 0, 0 }, grey[2] = { 0, 0 }, neutral[2] = { 0, 0 };
+	double csum[3] = { 0, 0, 0 }, cweight = 0;
 	float gains[3] = { 1, 1, 1 };
 	int r, b;
 
@@ -165,6 +168,13 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 			sum[0] += v[r];
 			sum[1] += g;
 			sum[2] += v[b];
+			/* (the central half of the frame counts twice for the camera's face metering) */
+			double w = (cx >= cells_w / 4 && cx < cells_w * 3 / 4 && cy >= cells_h / 4 && cy < cells_h * 3 / 4) ? 2.0 : 1.0;
+
+			cweight += w;
+			csum[0] += w * v[r];
+			csum[1] += w * g;
+			csum[2] += w * v[b];
 			/*
 			 * The white balance leaves out a cell with a colour near white -- a lamp, a screen:
 			 * green, the most sensitive, stops there first and the cell would count as magenta --
@@ -212,6 +222,7 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 	}
 	for (int c = 0; c < 3; c++) {
 		s->mean[c] = s->cells ? sum[c] / s->cells : 0;
+		s->center[c] = cweight > 0 ? csum[c] / cweight : 0;
 	}
 	for (int c = 0; c < 2; c++) {
 		s->grey[c] = s->grey_cells ? grey[c] / s->grey_cells : 0;
@@ -229,32 +240,243 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 /*
  * Green's mean towards 15 % of white, unless that would put 1 % of the picture into white. The
  * exposure, longest first: the frame's lines at the shortest frame, then gain to 16x, then frames up
- * to max_frame_lines, then gain to the most; beyond that, digital gain (up to 4x).
+ * to max_frame_lines, then gain to the most; beyond that, digital gain (up to isp->digital_max, 4x
+ * except the telephoto's 22.5x).
  */
 bool
 isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s, struct hakios_camera_command *c)
 {
 	double now = (double)f->exposure_lines * f->gain / f->gain_unity * isp->digital, ratio, want;
-	double target = 0.11 * WHITE /* (popsicle: 0.15 looked "flooded with sunlight") */, mean = s->mean[1] * isp->digital > 0.5 ? s->mean[1] * isp->digital : 0.5;
+	double bias = isp->exposure_bias;
+	double target, green = (isp->meter_center ? s->center[1] : s->mean[1]) * isp->digital;
+	double mean = green > 0.5 ? green : 0.5;
 	double bright = s->bright * isp->digital;
-	uint32_t fast = f->frame_lines_min - f->margin, longest = isp->max_frame_lines ? isp->max_frame_lines : 2 * f->frame_lines_min;
-	uint32_t lines, gain, frame_lines = 0;
-	double digital = 1;
+	/*
+	 * The sensor's own longest frame, not twice its shortest: the wide sensor's now ranges from
+	 * 3300 lines (60 fps, 16.7 ms) to 7940 lines (40 ms); it was fixed at 7940 before.  Asking for more
+	 * is clamped by the kernel, so the frame never matches what AE asked for and every step waits 15 frames.
+	 */
+	uint32_t longest = isp->max_frame_lines ? isp->max_frame_lines :
+	    f->frame_lines_max ? f->frame_lines_max : 2 * f->frame_lines_min;
+	/*
+	 * The stream's maximum frame rate sets the frame's length in lines.  At 60 fps the wide sensor's
+	 * shortest frame is 3300 lines: pin that length instead of recalculating it from the kernel's
+	 * line_ns every frame.  The kernel measures line_ns = frame interval / current VTS, so a change
+	 * of VTS makes the next line_ns (and the next VTS) wrong for eight frames; at 60 fps that fed
+	 * back into the frame length and exposure lines, and the AE brightness swung by more than 3x.
+	 * A 30 fps stream keeps its measured 6600 lines and may stretch towards the sensor's 7940.
+	 */
+	uint32_t fps_lines = 0;
+	if (isp->fps_max >= 50) {
+		fps_lines = f->frame_lines_min;
+	} else if (isp->fps_max > 0 && f->line_ns > 0) {
+		double at_fps = 1e9 / ((double)isp->fps_max * f->line_ns);
+		uint32_t lines_at_fps = (uint32_t)(at_fps + 0.999);
 
-	if (isp->asked && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain) && ++isp->asked_wait < 15) {
-		return false;                   /* (the last change not in the frames yet; after 15 frames: changed by the kernel, AE on) */
+		if (lines_at_fps >= f->frame_lines_min && lines_at_fps <= longest) {
+			fps_lines = lines_at_fps;
+		}
 	}
-	isp->asked_wait = 0;
-	/* (the measured levels are the sensor's: digital gain is applied to the picture only) */
-	ratio = target / mean;
-	if (bright * ratio > 0.9 * WHITE && bright > 0) {
-		ratio = 0.9 * WHITE / bright > target / mean * 0.5 ? 0.9 * WHITE / bright : target / mean * 0.5;
+	uint32_t fast = (fps_lines ? fps_lines : f->frame_lines_min) - f->margin;
+	if (fps_lines && isp->fps_max >= 50 && longest > fps_lines) {
+		longest = fps_lines;
 	}
-	ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
-	if (ratio > 0.94 && ratio < 1.06) {
+	/* (at 60 fps the hold and lock paths must keep the sensor at the 60 fps frame length too) */
+	uint32_t keep_lines = fps_lines && isp->fps_max >= 50 ? fps_lines :
+	    (f->frame_lines > fps_lines ? f->frame_lines : fps_lines);
+	uint32_t lines, gain, frame_lines = fps_lines;
+	uint32_t gain_max = f->gain_max;
+	double digital = 1, digital_max = isp->digital_max > 0 ? isp->digital_max : 4;
+	bool lock_adjust = false;
+
+	/* (HyperOS AEC_EVConfig: ev_ctrl_min -4 .. ev_ctrl_max +4; iOS sends the bias as Q8.8 EV) */
+	if (bias < -4.0) {
+		bias = -4.0;
+	} else if (bias > 4.0) {
+		bias = 4.0;
+	}
+	target = 0.11 * WHITE * pow(2.0, bias); /* (popsicle: 0.15 looked "flooded with sunlight") */
+	if (isp->ae_max_gain > 0 && (uint32_t)isp->ae_max_gain < gain_max) {
+		gain_max = (uint32_t)isp->ae_max_gain;
+	}
+
+	/*
+	 * The sensor's first frames after it starts (or after a lens switch) are not the scene: on
+	 * the wide they read 2-4/1023 for four frames, then the real scene.  On the very first frame
+	 * take AE over with a seed command; the kernel's own start values can sit at the wide's 62x
+	 * maximum (33.2 ms, 60.9x), which the real scene would then show overexposed for several
+	 * frames while AE settles.  A lens switch carries the last frame's equivalent exposure as the
+	 * seed; without one, cap the kernel's start at 16x.  Only after the five warm-up frames is the
+	 * scene measured and exposed normally.
+	 */
+	if (isp->ae_frames < AE_WARMUP) {
+		if (isp->ae_frames == 0) {
+			uint32_t cmd_lines = f->exposure_lines;
+			uint32_t cmd_gain = f->gain;
+			uint32_t gain_16x = f->gain_unity <= UINT32_MAX / 16 ? f->gain_unity * 16 : UINT32_MAX;
+			bool seeded = false;
+
+			if (isp->ae_handoff_ns > 0.0 && f->line_ns > 0 && f->gain_unity > 0 && gain_max > 0) {
+				double equiv = isp->ae_handoff_ns / (double)f->line_ns;  /* lines x gain / gain_unity */
+				uint32_t cap = keep_lines > f->margin ? keep_lines - f->margin : 8;
+
+				if (equiv > 0.0) {
+					if (equiv <= cap) {
+						cmd_lines = (uint32_t)(equiv + 0.5);
+						if (cmd_lines < 8) {
+							cmd_lines = 8;
+						}
+						cmd_gain = f->gain_unity;
+					} else {
+						double g = equiv / cap * f->gain_unity;
+
+						cmd_lines = cap;
+						if (g > gain_max) {
+							double l = equiv / ((double)gain_max / f->gain_unity);
+
+							g = gain_max;
+							cmd_lines = l > cap ? cap : (uint32_t)(l + 0.5);
+							if (cmd_lines < 8) {
+								cmd_lines = 8;
+							}
+						}
+						if (g < f->gain_unity) {
+							g = f->gain_unity;
+						}
+						cmd_gain = (uint32_t)g;
+					}
+					seeded = true;
+				}
+			}
+			if (!seeded) {
+				if (cmd_gain > gain_16x) {
+					cmd_gain = gain_16x;
+				}
+				if (cmd_gain < f->gain_unity) {
+					cmd_gain = f->gain_unity;
+				}
+			}
+			isp->ae_frames = 1;
+			isp->digital = 1;
+			isp->asked_lines = cmd_lines;
+			isp->asked_gain = cmd_gain;
+			isp->asked_frame_lines = keep_lines;
+			isp->asked = true;
+			isp->asked_wait = 0;
+			memset(c, 0, sizeof(*c));
+			c->command = HAKIOS_CAMERA_EXPOSURE;
+			c->a = cmd_lines;
+			c->b = cmd_gain;
+			c->c = keep_lines;
+			isp->ae_handoff_ns = 0.0;
+			return true;
+		}
+		isp->ae_frames++;
 		return false;
 	}
-	want = now * pow(ratio, 0.7);
+	if (isp->ae_frames == AE_WARMUP) {
+		/*
+		 * The hold command only stopped the kernel's own AE.  Its values may already be stale
+		 * by the time the sensor has settled, so treat the first settled frame as a fresh
+		 * measurement rather than waiting for that hold value to come back for 15 frames.
+		 */
+		isp->ae_frames++;
+		isp->asked = false;
+		isp->asked_wait = 0;
+	}
+
+	if (isp->ae_locked) {
+		/*
+		 * LockAENow holds the base exposure, but the Camera app's exposure slider (ExposureBias)
+		 * still works while AE is locked: scale the exposure held at lock by the change in bias.
+		 * The base and the last sent bias stay fixed, so rapid slider updates do not compound
+		 * against a frame that has not picked up the previous command yet.
+		 */
+		if (!isp->ae_lock_prev) {
+			isp->ae_lock_prev = true;
+			isp->ae_lock_now = now;
+			isp->ae_lock_bias0 = (float)bias;
+			isp->ae_lock_sent_bias = (float)bias;
+		}
+		if (!isp->asked) {
+			isp->asked_lines = f->exposure_lines;
+			isp->asked_gain = f->gain;
+			isp->asked_frame_lines = f->frame_lines;
+			isp->asked = true;
+			isp->asked_wait = 0;
+			isp->ae_lock_sent_bias = (float)bias;
+			memset(c, 0, sizeof(*c));
+			c->command = HAKIOS_CAMERA_EXPOSURE;
+			c->a = f->exposure_lines;
+			c->b = f->gain;
+			c->c = keep_lines;
+			return true;
+		}
+		if (fabsf((float)bias - isp->ae_lock_sent_bias) < 0.001f) {
+			return false;
+		}
+		lock_adjust = true;
+		want = isp->ae_lock_now * pow(2.0, bias - isp->ae_lock_bias0);
+		isp->ae_lock_sent_bias = (float)bias;
+		isp->asked_wait = 0;
+	} else {
+		isp->ae_lock_prev = false;
+	}
+	if (!lock_adjust) {
+		/*
+		 * Wait for the command in the frames, not for an exact match: the kernel rounds gain and
+		 * clamps lines to the frame, so a perfectly applied handoff seed rarely compares equal to
+		 * the requested integers.  Exact comparison left AE waiting its full 15-frame guard after
+		 * every seed and visible for half a second before the correction could start.
+		 */
+		if (isp->asked) {
+			double lines_off = fabs((double)f->exposure_lines - isp->asked_lines);
+			double gain_off = fabs((double)f->gain - isp->asked_gain);
+			bool applied = lines_off <= fmax(4.0, 0.01 * isp->asked_lines) &&
+			    gain_off <= fmax(1.0, 0.03 * isp->asked_gain);
+
+			if (!applied && ++isp->asked_wait < 15) {
+				return false;
+			}
+		}
+		isp->asked_wait = 0;
+		/* (the measured levels are the sensor's: digital gain is applied to the picture only) */
+		ratio = target / mean;
+		if (bright * ratio > 0.9 * WHITE && bright > 0) {
+			ratio = 0.9 * WHITE / bright > target / mean * 0.5 ? 0.9 * WHITE / bright : target / mean * 0.5;
+		}
+		ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
+		if (ratio > 0.94 && ratio < 1.06) {
+			/*
+			 * Holding is a decision too.  If no exposure command has gone out yet (for example a
+			 * frame on which AE wants to hold before the warm-up path has claimed the sensor), send
+			 * the held exposure now: the kernel keeps its own AE until userland's first exposure
+			 * command.  Marking the measured exposure as accepted also lets the guard ignore later
+			 * mismatched frames instead of driving AE to maximum gain.
+			 */
+			bool claim = !isp->asked;
+
+			isp->asked_lines = f->exposure_lines;
+			isp->asked_gain = f->gain;
+			isp->asked_frame_lines = f->frame_lines;
+			isp->asked = true;
+			isp->asked_wait = 0;
+			if (claim) {
+				memset(c, 0, sizeof(*c));
+				c->command = HAKIOS_CAMERA_EXPOSURE;
+				c->a = f->exposure_lines;
+				c->b = f->gain;
+				c->c = keep_lines;
+				return true;
+			}
+			return false;
+		}
+		/*
+		 * At 60 fps the exposure is at its frame-length limit and the analog gain is high; a softer
+		 * correction keeps the gain from swinging around the target while the new exposure settles.
+		 */
+		want = now * pow(ratio, isp->fps_max >= 50 ? 0.45 : 0.7);
+	}
 	if (want <= fast) {
 		/*
 		 * (12-03: at least 8, the kernel's own least -- asked fewer, the frames came with 8, never what was asked, and the
@@ -269,11 +491,11 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 		 * (held to the sensor's most: a sensor whose most is under 16x -- 15.5x on two of them -- is held there by the
 		 * kernel, and the frames' gain would never again be what was asked: the exposure would stop for good)
 		 */
-		if (gain > f->gain_max) {
+		if (gain > gain_max) {
 			/* (popsicle: the wide's gain is fixed -- the rest is the picture's own, digital) */
-			digital = want / ((double)lines * f->gain_max / f->gain_unity);
-			digital = digital > 4 ? 4 : digital;
-			gain = f->gain_max;
+			digital = want / ((double)lines * gain_max / f->gain_unity);
+			digital = digital > digital_max ? digital_max : digital;
+			gain = gain_max;
 		}
 	} else {
 		lines = (uint32_t)(want / 16);
@@ -281,10 +503,10 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 		frame_lines = lines + f->margin;
 		double g = want / lines;
 
-		if (g > (double)f->gain_max / f->gain_unity) {
-			digital = g / ((double)f->gain_max / f->gain_unity);
-			digital = digital > 4 ? 4 : digital;
-			g = (double)f->gain_max / f->gain_unity;
+		if (g > (double)gain_max / f->gain_unity) {
+			digital = g / ((double)gain_max / f->gain_unity);
+			digital = digital > digital_max ? digital_max : digital;
+			g = (double)gain_max / f->gain_unity;
 		}
 		gain = (uint32_t)(g * f->gain_unity);
 	}
@@ -369,6 +591,9 @@ keep_tint(const struct hakios_camera_frame *f, float *r, float *b, bool start)
 void
 isp_awb(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s)
 {
+	if (isp->wb_locked) {
+		return;
+	}
 	/*
 	 * The nearly grey cells, when there are enough of them; else every cell neither near
 	 * white nor near black, when there are enough of those (1 in 16); else every cell's light.
@@ -411,22 +636,34 @@ isp_awb(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_s
 		const struct isp_tuning *t = isp->tuning;
 		uint32_t i;
 		float u;
+		float grey_r = r, grey_b = b, line_r, line_b;
 
 		on_reference_line(t, 1 / r, 1 / b, &i, &u);
-		r = 1 / expf(logf(t->ref[i][0]) + u * (logf(t->ref[i + 1][0]) - logf(t->ref[i][0])));
-		b = 1 / expf(logf(t->ref[i][1]) + u * (logf(t->ref[i + 1][1]) - logf(t->ref[i][1])));
+		line_r = 1 / expf(logf(t->ref[i][0]) + u * (logf(t->ref[i + 1][0]) - logf(t->ref[i][0])));
+		line_b = 1 / expf(logf(t->ref[i][1]) + u * (logf(t->ref[i + 1][1]) - logf(t->ref[i][1])));
+		/*
+		 * The reference line is a prior, not a measurement.  A white/grey screen or sheet can
+		 * have a green-heavy spectrum that sits off the Planckian/locus line; snapping to the
+		 * line then leaves a cyan/green cast even though most cells are clearly neutral.  Here
+		 * the nearly-grey evidence is strong (weight 1): use the measured grey-world gains.
+		 * With little neutral evidence (weight 0) keep the line's tint protection; in between
+		 * fade between the two.  This is what makes a full grey screen agree with the
+		 * untuned grey-world path while still rejecting strongly coloured scenes.
+		 */
+		r = line_r + (grey_r - line_r) * w;
+		b = line_b + (grey_b - line_b) * w;
 	} else {
 		keep_tint(f, &r, &b, false);
 	}
 	r = r < 0.5f ? 0.5f : r > 4 ? 4 : r;
 	b = b < 0.5f ? 0.5f : b > 4 ? 4 : b;
 	/*
-	 * A tenth of the way for each frame of the *sensor's* (30 at the most), not for each that got here: the 3.5 a second of a
+	 * A fifth of the way for each frame of the *sensor's* (30 at the most), not for each that got here: the 3.5 a second of a
 	 * hot phone took eight seconds and more. The first picture with enough light in it, all of the way: the gains of 1 it
 	 * starts from are no light's, they are the sensor's own green.
 	 */
 	uint64_t frames = isp->wb_sequence != 0 && f->sequence > isp->wb_sequence ? f->sequence - isp->wb_sequence : 1;
-	float k = isp->wb_started || !many ? 1 - powf(0.9f, frames > 30 ? 30.0f : (float)frames) : 1;
+	float k = isp->wb_started || !many ? 1 - powf(0.8f, frames > 30 ? 30.0f : (float)frames) : 1;
 
 	isp->wb_started = isp->wb_started || many;
 	isp->wb_sequence = f->sequence;
@@ -999,6 +1236,147 @@ isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_frame *f
 	free(unpacked);
 }
 
+;
+/*
+ * (2027-01-01) A spatial denoiser for the still picture's NV12 output, guided by HyperOS's
+ * ModelAlgo4K denoise strengths (svq_config.json: 0.63 at low sensor gain up to 0.88 at
+ * 256/16 = 16x).  The ultra-wide and telephoto use strengths derived from their per-lens AINR
+ * noiseArgs curves; the front OV50M uses the ultra-wide OV50M curve as a fallback.  The GPU
+ * preview is unchanged; this runs once on the CPU still output after all of its pieces are
+ * rendered.
+ * Luma: a 3x3 edge-preserving filter whose range sigma grows with the strength; chroma: a 3x3
+ * same-parity average, blended a little less than luma.  The strength is 0 (off) or 0.63..0.88.
+ */
+void
+isp_denoise_still(const struct isp *isp, uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height)
+{
+	float strength = isp->denoise;
+	uint32_t uv_height = height / 2;
+	float sigma, ualpha;
+	int wr[256], i;
+	uint8_t *ring, *out, *rows[3];
+	uint32_t loaded, r, x;
+
+	if (strength <= 0.01f || y == NULL || uv == NULL || width < 3 || height < 3 || width > 8192 ||
+	    y_stride < width || uv_stride < width || uv_height < 2) {
+		return;
+	}
+	sigma = 4.0f + 24.0f * (strength - 0.63f) / 0.25f;
+	sigma = sigma < 2.0f ? 2.0f : sigma > 32.0f ? 32.0f : sigma;
+	for (i = 0; i < 256; i++) {
+		wr[i] = (int)(1024.0f * expf(-(float)(i * i) / (2.0f * sigma * sigma)) + 0.5f);
+	}
+	ring = malloc(3 * (size_t)width);
+	out = malloc((size_t)width);
+	if (ring == NULL || out == NULL) {
+		free(ring);
+		free(out);
+		return;
+	}
+	rows[0] = ring;
+	rows[1] = ring + width;
+	rows[2] = ring + 2 * (size_t)width;
+	memcpy(rows[0], y, width);
+	memcpy(rows[1], height > 1 ? y + y_stride : y, width);
+	loaded = height > 1 ? 1 : 0;
+	for (r = 0; r < height; r++) {
+		const uint8_t *above, *cur, *below;
+
+		if (r + 1 < height && loaded < r + 1) {
+			memcpy(rows[(r + 1) % 3], y + (size_t)(r + 1) * y_stride, width);
+			loaded = r + 1;
+		}
+		above = r > 0 ? rows[(r + 2) % 3] : rows[r % 3];
+		cur = rows[r % 3];
+		below = r + 1 < height ? rows[(r + 1) % 3] : cur;
+		for (x = 0; x < width; x++) {
+			int c = cur[x], acc = 1024 * c, wsum = 1024;
+			int dy, dx;
+
+			for (dy = -1; dy <= 1; dy++) {
+				const uint8_t *row = dy < 0 ? above : dy > 0 ? below : cur;
+
+				for (dx = -1; dx <= 1; dx++) {
+					int xx = (int)x + dx, v, d, spatial, w;
+
+					if (dx == 0 && dy == 0) {
+						continue;
+					}
+					if (xx < 0 || xx >= (int)width) {
+						continue;
+					}
+					v = row[xx];
+					d = v > c ? v - c : c - v;
+					spatial = dx == 0 || dy == 0 ? 1024 : 724;
+					w = (spatial * wr[d]) >> 10;
+					acc += w * v;
+					wsum += w;
+				}
+			}
+			int f = acc / wsum, o = c + (int)(strength * (float)(f - c) + (f >= c ? 0.5f : -0.5f));
+
+			out[x] = (uint8_t)(o < 0 ? 0 : o > 255 ? 255 : o);
+		}
+		memcpy(y + (size_t)r * y_stride, out, width);
+	}
+	free(out);
+	free(ring);
+	/* chroma: the same-parity neighbours of each interleaved Cb/Cr byte, 3x3 */
+	ring = malloc(3 * uv_stride);
+	out = malloc(uv_stride);
+	if (ring == NULL || out == NULL) {
+		free(ring);
+		free(out);
+		return;
+	}
+	rows[0] = ring;
+	rows[1] = ring + uv_stride;
+	rows[2] = ring + 2 * (size_t)uv_stride;
+	memcpy(rows[0], uv, uv_stride);
+	memcpy(rows[1], uv + uv_stride, uv_stride);
+	loaded = 1;
+	ualpha = 0.75f * strength;
+	for (r = 0; r < uv_height; r++) {
+		const uint8_t *above, *cur, *below;
+
+		if (r + 1 < uv_height && loaded < r + 1) {
+			memcpy(rows[(r + 1) % 3], uv + (size_t)(r + 1) * uv_stride, uv_stride);
+			loaded = r + 1;
+		}
+		above = r > 0 ? rows[(r + 2) % 3] : rows[r % 3];
+		cur = rows[r % 3];
+		below = r + 1 < uv_height ? rows[(r + 1) % 3] : cur;
+		for (x = 0; x < width; x++) {
+			int c = cur[x], acc = 4 * c, wsum = 4;
+			int dy, k;
+
+			for (dy = -1; dy <= 1; dy++) {
+				const uint8_t *row = dy < 0 ? above : dy > 0 ? below : cur;
+
+				for (k = -1; k <= 1; k++) {
+					int xx = (int)x + 2 * k, w;
+
+					if (k == 0 && dy == 0) {
+						continue;
+					}
+					if (xx < 0 || xx >= (int)width) {
+						continue;
+					}
+					w = (k == 0 ? 2 : 1) * (dy == 0 ? 2 : 1);
+					acc += w * row[xx];
+					wsum += w;
+				}
+			}
+			int o = c + (int)(ualpha * ((float)acc / wsum - c) + (acc >= c * wsum ? 0.5f : -0.5f));
+
+			out[x] = (uint8_t)(o < 0 ? 0 : o > 255 ? 255 : o);
+		}
+		memcpy(uv + (size_t)r * uv_stride, out, width);
+	}
+	free(out);
+	free(ring);
+}
+
 /* ---- lens shading from a flat field --------------------------------------------------------------------- */
 
 bool
@@ -1198,26 +1576,74 @@ tune_blend(const struct isp_tune_set *set, float lux_index, float cct, size_t fl
 }
 
 void
+isp_set_unit_lsc(struct isp *isp, const uint8_t *block, size_t len)
+{
+	const int cells = 4 * LSC_H * LSC_W;
+
+	if (block == NULL || len != (size_t)(4 + 2 * cells) || block[0] != 0x01 || block[1] != 0x55) {
+		isp->unit_lsc_ok = false;
+		return;
+	}
+	for (int i = 0; i < cells; i++) {
+		uint32_t v = (uint32_t)block[4 + 2 * i] << 8 | block[5 + 2 * i];
+
+		if (v == 0 || v > 1023) {
+			isp->unit_lsc_ok = false;
+			return;
+		}
+		isp->unit_lsc[i] = (uint16_t)v;
+	}
+	isp->unit_lsc_ok = true;
+}
+
+void
+isp_set_unit_wb(struct isp *isp, uint16_t r, uint16_t g, uint16_t b, uint16_t q)
+{
+	isp->unit_wb[0] = r;
+	isp->unit_wb[1] = g;
+	isp->unit_wb[2] = b;
+	isp->unit_wb_q = q;
+	isp->unit_wb_ok = r != 0 && g != 0 && b != 0 && q != 0;
+}
+
+void
 isp_tune(struct isp *isp, float lux_index, float cct)
 {
 	const struct isp_tuning *t = isp->tuning;
 	float m[9], g[4 * LSC_H * LSC_W];
 	const int grid = LSC_H * LSC_W;
 
-	if (t == NULL) {
-		return;
+	if (t != NULL) {
+		tune_blend(&t->ccm, lux_index, cct, 9, m);
+		isp_set_ccm(isp, m);
 	}
-	tune_blend(&t->ccm, lux_index, cct, 9, m);
-	isp_set_ccm(isp, m);
-	tune_blend(&t->lsc, lux_index, cct, 4 * (size_t)grid, g);
-	for (int gy = 0; gy < LSC_H; gy++) {
-		for (int gx = 0; gx < LSC_W; gx++) {
-			int at = gy * LSC_W + gx;
+	if (isp->unit_lsc_ok) {
+		/*
+		 * (2027-01-01) The module's own EEPROM shading (1023 / relative sensitivity) over the tuning's
+		 * nominal mesh: the tuning's four grids are the average module's, the EEPROM's are this lens's.
+		 */
+		for (int gy = 0; gy < LSC_H; gy++) {
+			for (int gx = 0; gx < LSC_W; gx++) {
+				int at = gy * LSC_W + gx;
 
-			isp->lsc.gain[0][gy][gx] = g[at];
-			isp->lsc.gain[1][gy][gx] = (g[grid + at] + g[2 * grid + at]) / 2;
-			isp->lsc.gain[2][gy][gx] = g[3 * grid + at];
+				isp->lsc.gain[0][gy][gx] = 1023.0f / isp->unit_lsc[4 * at];
+				isp->lsc.gain[1][gy][gx] = (1023.0f / isp->unit_lsc[4 * at + 1] +
+				    1023.0f / isp->unit_lsc[4 * at + 2]) / 2;
+				isp->lsc.gain[2][gy][gx] = 1023.0f / isp->unit_lsc[4 * at + 3];
+			}
 		}
+		isp->lsc.on = true;
+	} else if (t != NULL) {
+		tune_blend(&t->lsc, lux_index, cct, 4 * (size_t)grid, g);
+		for (int gy = 0; gy < LSC_H; gy++) {
+			for (int gx = 0; gx < LSC_W; gx++) {
+				int at = gy * LSC_W + gx;
+
+				isp->lsc.gain[0][gy][gx] = g[at];
+				isp->lsc.gain[1][gy][gx] = (g[grid + at] + g[2 * grid + at]) / 2;
+				isp->lsc.gain[2][gy][gx] = g[3 * grid + at];
+			}
+		}
+		isp->lsc.on = true;
 	}
-	isp->lsc.on = true;
 }

@@ -413,26 +413,62 @@ no_packed_stills(__unused id self, __unused SEL selector)
 }
 
 /*
- * No HDR photographs: with scheme 2 the still image pipeline put a BWHDRNode before the noise reduction wherever
- * the format says HDR (N104's do), and the node's sample buffer processor is the iPhone's, which is not here:
- * -[BWHDRNode _setupSampleBufferProcessor] read through NULL when the graph went live, and cameracaptured died of
- * it at every start of the camera (SIGSEGV, far 8; logs/092322-run.log in hakios-sm7325). A bracket of exposures
- * has nothing to fuse it here anyway. (The pipeline's configuration takes it with a direct setter, -setHdrSupported:,
- * which the runtime does not see: the format's answer is where it comes from.)
+ * HDR photographs: the phone does HDR in the sensor (Xiaomi's 3rd-generation LOFIC/ADRC plus the Leica
+ * light-and-shadow processing), not in an Apple HDR sample buffer processor.  The iPhone's BWHDRNode would
+ * still be built for an HDR format; its prepare reads through the missing processor's NULL vtable
+ * (-[BWHDRNode _setupSampleBufferProcessor], SIGSEGV far 8), so call only BWNode's superclass prepare and
+ * pass each buffer straight downstream.  BWSISNode is passed by the same way for the same reason.
  */
-static BOOL
-no_hdr(__unused id self, __unused SEL selector)
+static void
+hdr_log_line(const char *what, id self)
 {
-	static bool said;
+	char line[192];
+	int n = snprintf(line, sizeof(line), "hakios: cameracaptured: HDR/SIS bypass %s [%s]\n", what,
+	    self != nil ? object_getClassName(self) : "nil");
+	int fd;
 
-	if (!said) {
-		said = true;
-		say("hakios: cameracaptured: no HDR photographs (no HDR processor here)\n");
+	if (n <= 0) {
+		return;
 	}
-	return NO;
+	if (n > (int)sizeof(line)) {
+		n = (int)sizeof(line);
+	}
+	fd = open("/private/var/tmp/camera_device.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+	if (fd >= 0) {
+		(void)write(fd, line, (size_t)n);
+		close(fd);
+	}
 }
 
-/* A photograph's noise reduction (BWGNRNode) is the iPhone's and never hands the picture back: passed by */
+static void
+hdr_node_prepare(id self, SEL selector)
+{
+	Class cls = self != nil ? class_getSuperclass(object_getClass(self)) : Nil;
+	IMP imp = NULL;
+	static unsigned said;
+
+	while (cls != Nil) {
+		Method m = class_getInstanceMethod(cls, selector);
+		IMP candidate = m != NULL ? method_getImplementation(m) : NULL;
+
+		if (candidate != NULL && candidate != (IMP)hdr_node_prepare) {
+			imp = candidate;
+			break;
+		}
+		cls = class_getSuperclass(cls);
+	}
+	if (said++ < 8) {
+		say("hakios: cameracaptured: -[%s prepareForCurrentConfigurationToBecomeLive] super-only (HDR/SIS passed by)\n",
+		    self != nil ? object_getClassName(self) : "nil");
+		hdr_log_line("prepare super-only", self);
+	}
+	if (imp != NULL) {
+		((void (*)(id, SEL))imp)(self, selector);
+	}
+}
+
+/* A photograph's noise reduction (BWGNRNode) is the iPhone's and never hands the picture back: passed by.
+ * BWHDRNode/BWSISNode use the same pass-through for their render. */
 static void
 gnr_render(id self, __unused SEL selector, void *sample_buffer, __unused id input)
 {
@@ -699,7 +735,14 @@ camera_init(void)
 	}
 	replace("FigCaptureSourceVideoFormat", "usesPacked10BitFirmwareStillImageOutputPixelFormat", "B@:",
 	    (IMP)no_packed_stills, NULL);
-	replace("FigCaptureSourceVideoFormat", "isHDRSupported", "B@:", (IMP)no_hdr, NULL);
+	/*
+	 * HDR formats stay as the source gives them: the sensor's LOFIC/ADRC path supplies the dynamic range;
+	 * the missing Apple HDR/SIS processors are passed by instead.
+	 */
+	replace("BWHDRNode", "prepareForCurrentConfigurationToBecomeLive", "v@:", (IMP)hdr_node_prepare, NULL);
+	replace("BWHDRNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)gnr_render, NULL);
+	replace("BWSISNode", "prepareForCurrentConfigurationToBecomeLive", "v@:", (IMP)hdr_node_prepare, NULL);
+	replace("BWSISNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)gnr_render, NULL);
 	if (replace("BWStillImageScalerNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)photo_scaler_render, &was)) {
 		original_scaler_render = (void (*)(id, SEL, void *, id))was;
 	}

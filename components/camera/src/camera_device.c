@@ -25,7 +25,7 @@
  *
  * The shutter: StillImageCaptureNow asks for one frame of the whole sensor on the StillImage output
  * (the time machine's TimeMachineSuspendNow/ResumeNow are taken and ignored). Focus, where there is
- * a lens motor (the wide camera's): by contrast, continuous, and on the window a tap gives (af_frame()).
+ * a lens motor (all four lenses now): by contrast, continuous, and on the window a tap gives (af_frame()).
  *
  * Everything asked of the device and the streams that is not answered here is said in mediaserverd's
  * log ("hakios: camera: ..."), once per property.
@@ -38,12 +38,15 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <time.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
 #include <math.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -88,6 +91,31 @@ hakios_camera_say(const char *format, ...)
 	line[n++] = '\n';
 #ifdef HAKIOS_IOS27
 	write(hakios_camera_log, line, (size_t)n);
+	{
+		/*
+		 * (2026-12-30) Keep the camera's own lines where they can be read over SSH:
+		 * mediaserverd's original stderr is not readable, and /private/var/tmp lasts
+		 * for this boot (enough for a measurement; cleared at the next boot).
+		 */
+		static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
+		static int log = -1;
+
+		pthread_mutex_lock(&log_lock);
+		if (log < 0) {
+			log = open("/private/var/tmp/camera_device.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+			if (log >= 0) {
+				struct stat st;
+
+				if (fstat(log, &st) == 0 && st.st_size > 8 << 20) {
+					(void)ftruncate(log, 0);
+				}
+			}
+		}
+		if (log >= 0) {
+			(void)write(log, line, (size_t)n);
+		}
+		pthread_mutex_unlock(&log_lock);
+	}
 #else
 	write(2, line, (size_t)n);
 #endif
@@ -95,6 +123,7 @@ hakios_camera_say(const char *format, ...)
 #define say hakios_camera_say
 #define SENSOR_TELE     4       /* (the kernel's sensor number of the telephoto: camera_sm8850.c links[3].ios) */
 #define SENSOR_FRONT    2       /* (the kernel's sensor number of the front camera: camera_sm8850.c DARWIN_FRONT) */
+#define SENSOR_WIDE     1       /* (the kernel's sensor number of the wide camera: camera_sm8850.c links[2].ios) */
 
 /* ---- CoreMedia's derived objects, as Darwin 16.5 lays them out ---------------------------------------- */
 
@@ -163,7 +192,8 @@ static CFStringRef port_front;          /* kFigCapturePortType_FrontFacingCamera
  */
 enum {
 	MD_PORT, MD_PTS, MD_EXPOSURE, MD_AGC, MD_ISP_DGAIN, MD_SENSOR_DGAIN, MD_ISO_BASE, MD_FRAME_RATE, MD_LUX, MD_SNR,
-	MD_AF_STATUS, MD_FOCUSING, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM, MD_KEYS
+	MD_AF_STATUS, MD_FOCUSING, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM,
+	MD_CURRENT_FOCUS, MD_FOCUS_CMDID, MD_AF_STABLE, MD_FOCUS_PEAKS, MD_KEYS
 };
 static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_PortType", "kFigCaptureSampleBufferAttachmentKey_OriginalPresentationTimeStamp",
@@ -172,10 +202,15 @@ static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_LuxLevel", "kFigCaptureStreamMetadata_NormalizedSNR", "kFigCaptureStreamMetadata_AFStatus",
 	"kFigCaptureStreamMetadata_FocusingMethod", "kFigCaptureStreamMetadata_AEStable", "kFigCaptureStreamMetadata_AELocked",
 	"kFigCaptureStreamMetadata_AWBStable", "kFigCaptureStreamMetadata_AWBLocked", "kFigCaptureStreamMetadata_AFLocked",
-	"kFigCaptureStreamMetadata_ZoomFactor",
+	"kFigCaptureStreamMetadata_ZoomFactor", "kFigCaptureStreamMetadata_CurrentFocusPosition",
+	"kFigCaptureStreamMetadata_FocusNowCommandID", "kFigCaptureStreamMetadata_AFStable",
+	"kFigCaptureStreamMetadata_FocusPeakSumArray",
 };
 static CFStringRef md_key[MD_KEYS];
 static CFStringRef md_attachment;       /* kFigCaptureSampleBufferAttachmentKey_MetadataDictionary */
+/* CMCapture latches only a positive int32 command id; this bit pattern is not one. */
+#define FOCUS_CMDID_IDLE (-559038737)
+static CFArrayRef md_focus_peaks;       /* the sixteen zero focus peak sums every frame carries */
 
 static bool
 find_functions(void)
@@ -197,6 +232,26 @@ find_functions(void)
 		md_key[i] = port != NULL ? *port : NULL;
 		if (md_key[i] == NULL) {
 			say("%s is not there: the frames' metadata go without it", md_names[i]);
+		}
+	}
+	/*
+	 * The autofocus sample buffer processor skips its FocusNow command confirmation when
+	 * FocusPeakSumArray is absent; the reference-frame choice reads it too.  This HAL has no
+	 * ISP focus statistics to fill it with, so use zeros, as the upstream camera HAL does.
+	 */
+	if (md_focus_peaks == NULL && md_key[MD_FOCUS_PEAKS] != NULL) {
+		int64_t zero = 0;
+		CFNumberRef z = CFNumberCreate(NULL, kCFNumberSInt64Type, &zero);
+
+		if (z != NULL) {
+			const void *peaks[16];
+
+			for (size_t k = 0; k < sizeof(peaks) / sizeof(peaks[0]); k++) {
+				peaks[k] = z;
+			}
+			md_focus_peaks = CFArrayCreate(NULL, peaks, (CFIndex)(sizeof(peaks) / sizeof(peaks[0])),
+			    &kCFTypeArrayCallBacks);
+			CFRelease(z);
 		}
 	}
 	if (md_attachment == NULL || md_key[MD_PORT] == NULL) {
@@ -263,6 +318,12 @@ number_i(int64_t v)
 }
 
 static CFNumberRef
+number_i32(int32_t v)
+{
+	return CFNumberCreate(NULL, kCFNumberSInt32Type, &v);
+}
+
+static CFNumberRef
 number_f(double v)
 {
 	return CFNumberCreate(NULL, kCFNumberDoubleType, &v);
@@ -316,6 +377,9 @@ static const struct prop stream_props[] = {
 	{ "MaximumAllowedFrameRate", "Number", "ReadWrite" }, { "VideoOutputConfigurations", "Collection", "ReadWrite" },
 	{ "VideoOutputsEnabled", "Collection", "ReadWrite" }, { "VideoOutputHandlers", "Collection", "WriteOnly" },
 	{ "DeferAdditionOfAttachments", "Boolean", "ReadWrite" }, { "TorchLevel", "Number", "ReadWrite" },
+	{ "HasFlash", "Boolean", "ReadOnly" }, { "HasTorch", "Boolean", "ReadOnly" },
+	{ "TorchAvailable", "Boolean", "ReadOnly" }, { "TorchActive", "Boolean", "ReadOnly" },
+	{ "TorchBeamWidth", "Number", "ReadWrite" },
 	{ "HighCurrentTorchEnabled", "Boolean", "ReadWrite" }, { "ColorSpace", "Number", "ReadWrite" }, { "ZoomFactor", "Number", "ReadWrite" },
 	{ "ExposureBias", "Number", "ReadWrite" }, { "DeviceOrientation", "Number", "ReadWrite" }, { "FlashMode", "Number", "ReadWrite" },
 	{ "StillImageCaptureNow", "Collection", "WriteOnly" }, { "LockAENow", "Boolean", "WriteOnly" }, { "UnlockAENow", "Boolean", "WriteOnly" },
@@ -327,7 +391,7 @@ static const struct prop stream_props[] = {
 	{ "RegionOfInterestForCameraControls", "Collection", "ReadWrite" }, { "AEMeteringMode", "Number", "ReadWrite" },
 	{ "MaxFrameCoalescingDuration", "Number", "ReadWrite" }, { "LimitAERange", "Boolean", "ReadWrite" },
 	{ "TimeMachineSuspendNow", "Boolean", "WriteOnly" }, { "TimeMachineResumeNow", "Boolean", "WriteOnly" },
-	/* focus (the wide camera's lens motor; see af_frame()) */
+	/* focus (the lens motors; see af_frame()) */
 	{ "AutoFocusNow", "Collection", "WriteOnly" }, { "ContinuousAutoFocusNow", "Collection", "WriteOnly" },
 	{ "FocusNow", "Collection", "WriteOnly" }, { "PeakTrackingFocusNow", "Collection", "WriteOnly" },
 	{ "LockAFNow", "Boolean", "WriteOnly" }, { "ManualFocusNow", "Collection", "WriteOnly" },
@@ -335,6 +399,10 @@ static const struct prop stream_props[] = {
 }, device_props[] = {
 	{ "StreamArray", "Collection", "ReadOnly" }, { "Clock", "Clock", "ReadOnly" }, { "ClientIsActive", "Boolean", "ReadWrite" },
 	{ "SupportedSynchronizedStreamsGroups", "Collection", "ReadOnly" }, { "MemoryPoolID", "Number", "ReadWrite" },
+	/* (the AVCaptureDevice capability queries may look at the device, not only its stream) */
+	{ "HasFlash", "Boolean", "ReadOnly" }, { "HasTorch", "Boolean", "ReadOnly" },
+	{ "TorchAvailable", "Boolean", "ReadOnly" }, { "TorchActive", "Boolean", "ReadOnly" },
+	{ "TorchBeamWidth", "Number", "ReadWrite" },
 };
 
 static CFDictionaryRef
@@ -363,7 +431,7 @@ struct fmt {
 	bool            sifr;
 	int             fes_width, fes_height, crop_width, crop_height;
 };
-#define FORMATS 3
+#define FORMATS 4
 
 /* ---- the formats ----------------------------------------------------------------------------------- */
 
@@ -480,6 +548,7 @@ static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondarySc
 #else
 #define MAX_ZOOM        16              /* (the most the iPhone X's wide camera zooms digitally) */
 #endif
+#define FRONT_MAX_ZOOM  2.0f            /* (12-31: the front camera's digital zoom, 1x..2x) */
 
 #ifdef HAKIOS_IOS27
 /*
@@ -490,6 +559,11 @@ static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondarySc
  * the ZoomFactor asked for was applied, or the graph would crop the rest itself.
  */
 #define BACK_BASE_ZOOM  2.0f
+/*
+ * Preliminary zoom data (12-31): these ratios come from the modules' reported focal lengths and
+ * still need calibration against real captures (the ultra-wide crop point, the wide/tele switch
+ * and the front 1x/2x framing).  Do not treat them as measured calibration values yet.
+ */
 /*
  * (12-03) The ultra wide behind the same back camera: the zoom counts in the ultra wide's units already (Dual Wide), so
  * a ZoomFactor below the wide's whole frame (2.0) is the ultra wide's sensor (the kernel's 3), cropped to what was asked.
@@ -541,7 +615,8 @@ static const struct camera {
 	/*
 	 * Darwin 26/27: the identity is an iPhone 11 (iPhone12,1), so the formats are N104's, from
 	 * CMCapture.framework/N104/AVCaptureSession.plist: "Photo", "Video-FullSensor-FES-30" (1080p and 720p at
-	 * 30 and the High preset), "Video-60" (back) or "Video-30" (front: UHD). None of D22's would match.
+	 * 30 and the High preset), "Video-60" (back 4K) and "Video-FES-60" (back 1080p/720p 60); the front is
+	 * "Video-30" (UHD). None of D22's would match.
 	 */
 	/*
 	 * (12-11, owner: the photo in Photos was cut to ~2/3 of the preview) the Camera app's session runs format 1 (the
@@ -551,7 +626,8 @@ static const struct camera {
 	 */
 	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
 	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4032, 3024 },
-	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0503 },       /* N104's DefaultSensorIDs */
+	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 },
+	    { 4224, 2384, 60, true, 2304, 1296, 0, 0 } }, 0x0503 },       /* N104's Photo, FES-30, Video-60 and Video-FES-60 */
 	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
 	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 3024 },
 	    { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514 },
@@ -582,11 +658,24 @@ struct stream {
 	int             format_index;
 	double          min_fps, max_fps;
 	float           zoom;           /* ZoomFactor: the picture is the middle 1/zoom of the sensor each way */
+	int32_t         exposure_bias_raw; /* (ExposureBias: Q8.8 EV, 256 = 0 EV; see isp_ae) */
+	float           exposure_bias;  /* (EV, clamped to HyperOS AEC_EVConfig's -4..+4) */
+	bool            ae_locked;      /* (LockAENow, until UnlockAENow) */
+	bool            awb_locked;     /* (LockAWBNow, until UnlockAWBNow) */
+	bool            awb_locked_by_video; /* (AWB lock applied automatically for a video clip) */
+	bool            video_recording; /* (VideoRecordingInProgress) */
+	int32_t         ae_max_gain;    /* (AEMaxGain, in the frames' 1/256 gain units; 0: not set) */
+	bool            chroma_nr;      /* (ChromaNoiseReductionEnabled) */
+	bool            temporal_nr;    /* (TemporalNoiseReductionEnabled) */
+	bool            meter_center;   /* AEMeteringMode Face/Center/Spot */
 	const struct camera *camera;
 	CFStringRef     port;
 	bool            af_now;         /* a focus asked for (AutoFocusNow and the like): a search at the next frame */
 	bool            af_locked;      /* LockAFNow: no search but one asked for */
+	uint64_t        af_locked_at;   /* FocusNow LockTimeout: when the lock began (mach time) */
+	unsigned        af_lock_timeout_ms; /* FocusNow LockTimeout in ms; 0: no timeout */
 	float           af_window[4];   /* AFWindowParams: where to focus, as fractions of the frame (x0, y0, x1, y1) */
+	int64_t         focus_cmdid;    /* FocusNow CommandID the next frame metadata answers */
 	struct output   out[OUTPUTS];
 	pthread_mutex_t lock;
 	pthread_t       worker;
@@ -596,9 +685,17 @@ struct stream {
 	bool            worker_done;    /* the worker has ended, by itself or asked to: set by the worker alone, as it ends */
 	volatile bool   graph_running;  /* the capture graph has started this stream: frames may be given out */
 	int             torch;
+	int             flash;          /* /dev/hakios-flash: the still photograph's photo-flash channel */
+	float           torch_level;    /* the last TorchLevel asked for (0: off; TorchActive) */
+	bool            flash_on;       /* the LED is on for a photograph asked for by StillImageCaptureNow */
+	unsigned        flash_wait;     /* frames left before that frame is taken (the exposure after the LED came on) */
+	uint8_t         flash_mode;     /* FlashMode: 0 off, 1 on, 2 auto */
 	uint64_t        frames, stills_given;
 	uint32_t        alt;            /* (iOS 27, the back camera) the other back sensor the zoom wants: 0 the wide, 3 ultra, 4 tele */
 	uint64_t        alt_asked;      /* (mach time) when it was asked for: no frame of it in 5 s -> the wide again */
+	uint64_t        alt_ultra_since; /* (mach time) the zoom first wanted the ultra wide: debounces the app's startup 1.0 */
+	uint64_t        first_frame_at; /* (mach time) first frame of this graph start */
+	bool            alt_ultra_settled; /* the app's opening zoom sequence has had time to finish */
 };
 
 /*
@@ -629,6 +726,28 @@ alt_name(uint32_t alt)
 	return alt == SENSOR_ULTRA ? "ultra wide" : alt == SENSOR_TELE ? "telephoto" : "wide";
 }
 #endif
+
+/*
+ * How much more exposure a lens needs than the wide for the same light.  The rear sensors differ
+ * in pixel sensitivity and readout: at the same office light the wide settles near 80 ms of
+ * equivalent exposure (lines x gain), the ultra wide near 238 ms and the telephoto near 189 ms.
+ * Carrying a wide frame's raw exposure to the ultra wide left it three times too dark, and the
+ * reverse left the wide three times too bright, so convert with these ratios before seeding.
+ * A lens without a measured ratio uses the previous lens's exposure unchanged.
+ */
+static double
+ae_sensor_sensitivity(uint32_t sensor)
+{
+	switch (sensor) {
+	case SENSOR_ULTRA:
+		return 3.0;
+	case SENSOR_TELE:
+		return 2.4;
+	default:
+		return 1.0;
+	}
+}
+
 
 /* (12-03) the sensor a stream shows now: the camera's, or the ultra wide for a back camera zoomed out past the wide's frame */
 static uint32_t
@@ -675,12 +794,12 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		/*
 		 * With a sensor known, the motion processing (FigMotionProcessingUtilities) asks the module's lens,
 		 * focus actuator and stabilisation integrator as well, and fails the stream's start without them
-		 * ("lensIDcf && actuatorIDcf && integratorIDcf", -12783: the session never ran). The tuning's
-		 * FocalLengthCharacterization knows lens 1 with actuator 1 on the back camera, and lens 1 with none
-		 * (a fixed focus) on the front one.
+		 * ("lensIDcf && actuatorIDcf && integratorIDcf", -12783: the session never ran). The back
+		 * camera and the front OV50M both have an actuator now: the front's PD9302AB is driven by the
+		 * kernel (camera_sm8850.c), so both report actuator 1.
 		 */
 		put(info, "ModuleLensID", number_i(1));
-		put(info, "ModuleActuatorID", number_i(port_front != NULL && CFEqual(s->port, port_front) ? 0 : 1));
+		put(info, "ModuleActuatorID", number_i(1));
 		put(info, "ModuleIntegratorID", number_i(1));
 		value = info;
 	} else if (key_is(key, "UniqueID") || key_is(key, "ModelID")) {
@@ -700,6 +819,13 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	} else if (key_is(key, "Clock")) {
 		value = CFRetain(CMClockGetHostTimeClock());
 	} else if (key_is(key, "TorchLevel") || key_is(key, "ExposureBias")) {
+		value = number_f(0);
+	} else if (key_is(key, "HasFlash") || key_is(key, "HasTorch") || key_is(key, "TorchAvailable")) {
+		/* (the flash is on the back camera; the front has none, as on the phones this models) */
+		value = CFRetain(!s->camera->front ? kCFBooleanTrue : kCFBooleanFalse);
+	} else if (key_is(key, "TorchActive")) {
+		value = CFRetain(!s->camera->front && s->torch_level > 0.0f ? kCFBooleanTrue : kCFBooleanFalse);
+	} else if (key_is(key, "TorchBeamWidth")) {
 		value = number_f(0);
 	} else if (key_is(key, "VideoOutputConfigurations") || key_is(key, "VideoOutputsEnabled")) {
 		/*
@@ -769,7 +895,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		 */
 		value = number_f(s->camera->pixel_size);
 	} else if (key_is(key, "MaxZoomFactor")) {
-		value = number_f(MAX_ZOOM);
+		value = number_f(s->camera->front ? FRONT_MAX_ZOOM : MAX_ZOOM);
 	} else if (key_is(key, "ZoomFactor")) {
 		value = number_f(s->zoom);
 	} else if (key_is(key, "SupportedColorSpaces")) {
@@ -804,6 +930,8 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 }
 
 static void torch_set(struct stream *s, CFTypeRef value);
+static void torch_level_set(struct stream *s, float level);
+static void flash_level_set(struct stream *s, float level);
 
 static double
 dict_number(CFDictionaryRef d, const char *name, double otherwise)
@@ -864,6 +992,80 @@ af_window(struct stream *s, CFTypeRef value)
 	say("focus: window %.3f %.3f %.3f %.3f", s->af_window[0], s->af_window[1], s->af_window[2], s->af_window[3]);
 }
 
+/*
+ * (2026-12-30) FocusNow's value is a dictionary, e.g. { CommandID = 1; FocusSpeed = 9;
+ * LockAfterFocus = 1; LockTimeout = 5000; ... }.  Camera.app sends LockAFNow, the window and then
+ * this command for a tap; LockAfterFocus asks that this one focus be followed by a lock until the
+ * next focus request or LockTimeout (Camera.app sends 5000 ms).  Treating the command as always
+ * "unlocked" made a tap followed by 1-3 s of automatic refocusing after every later scene
+ * change, which is not what the app asked for; keeping the lock forever instead stopped later
+ * taps from starting a new focus.  So the lock expires at LockTimeout and automatic focus resumes.
+ */
+static bool
+focus_locks_after(CFTypeRef value)
+{
+	CFTypeRef lock;
+
+	if (value == NULL || CFGetTypeID(value) != CFDictionaryGetTypeID()) {
+		return false;
+	}
+	lock = CFDictionaryGetValue(value, CFSTR("LockAfterFocus"));
+	if (lock == NULL) {
+		return false;
+	}
+	if (CFGetTypeID(lock) == CFBooleanGetTypeID()) {
+		return CFBooleanGetValue(lock);
+	}
+	if (CFGetTypeID(lock) == CFNumberGetTypeID()) {
+		int i = 0;
+
+		CFNumberGetValue(lock, kCFNumberIntType, &i);
+		return i != 0;
+	}
+	return false;
+}
+
+/* LockTimeout is in milliseconds; 5000 is what Camera.app sends with LockAfterFocus=1. */
+static unsigned
+focus_lock_timeout(CFTypeRef value)
+{
+	CFTypeRef timeout;
+	int ms = 5000;
+
+	if (value == NULL || CFGetTypeID(value) != CFDictionaryGetTypeID()) {
+		return 5000;
+	}
+	timeout = CFDictionaryGetValue(value, CFSTR("LockTimeout"));
+	if (timeout != NULL && CFGetTypeID(timeout) == CFNumberGetTypeID()) {
+		CFNumberGetValue(timeout, kCFNumberIntType, &ms);
+	}
+	if (ms < 0) {
+		ms = 0;
+	} else if (ms > 60000) {
+		ms = 60000;
+	}
+	return (unsigned)ms;
+}
+
+/*
+ * (2027-01-01) Camera.app's Settings > Camera > Record Video > Lock White Balance preference.  Camera.app does
+ * not send LockAWBNow to this custom FigCaptureSource, so the stream reads the preference when recording starts
+ * and freezes the ISP's white balance gains itself (VideoRecordingInProgress).  Explicit LockAWBNow/UnlockAWBNow
+ * still works independently for other clients.
+ */
+static bool
+camera_app_locks_wb_for_video(void)
+{
+	CFPropertyListRef v = CFPreferencesCopyValue(CFSTR("CAMUserPreferenceLockWhiteBalanceDuringVideoRecording"),
+	    CFSTR("com.apple.camera"), CFSTR("mobile"), kCFPreferencesAnyHost);
+	bool on = v != NULL && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue(v);
+
+	if (v != NULL) {
+		CFRelease(v);
+	}
+	return on;
+}
+
 static OSStatus
 stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 {
@@ -893,11 +1095,129 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
 			CFNumberGetValue(value, kCFNumberDoubleType, &zoom);
 		}
-		zoom = !(zoom >= 1) ? 1 : zoom > MAX_ZOOM ? MAX_ZOOM : zoom;        /* (NaN: 1, not a NaN crop) */
+		double most = s->camera->front ? FRONT_MAX_ZOOM : MAX_ZOOM;
+
+		zoom = !(zoom >= 1) ? 1 : zoom > most ? most : zoom;        /* (NaN: 1, not a NaN crop) */
 		if (fabs(zoom - s->zoom) >= 0.25 || (zoom == 1) != (s->zoom == 1)) {
 			say("stream: zoom %.2fx", zoom);
 		}
 		s->zoom = (float)zoom;
+		return 0;
+	}
+	if (key_is(key, "ExposureBias")) {
+		/*
+		 * (2027-01-01) iOS Camera app's exposure slider: the capture graph sets ExposureBias as a
+		 * Q8.8 fixed-point EV (256 = 0 EV, e.g. 512 = +1 EV, 0 = -1 EV); the value was read as 0
+		 * before and every set ignored, which is why manual exposure did nothing.  HyperOS's
+		 * AEC_EVConfig limits its manual EV control to ev_ctrl_min -4 .. ev_ctrl_max +4.
+		 */
+		int32_t raw = 0;
+		float ev;
+
+		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			CFNumberGetValue(value, kCFNumberSInt32Type, &raw);
+		}
+		ev = ((float)raw - 256.0f) / 256.0f;
+		if (ev < -4.0f) {
+			ev = -4.0f;
+		} else if (ev > 4.0f) {
+			ev = 4.0f;
+		}
+		if (raw != s->exposure_bias_raw) {
+			s->exposure_bias_raw = raw;
+			s->exposure_bias = ev;
+			say("ae: ExposureBias raw %d -> %+.3f EV", raw, ev);
+		}
+		return 0;
+	}
+	if (key_is(key, "AEMaxGain")) {
+		int32_t raw = 0;
+
+		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			CFNumberGetValue(value, kCFNumberSInt32Type, &raw);
+		}
+		if (raw != s->ae_max_gain) {
+			s->ae_max_gain = raw;
+			say("ae: AEMaxGain %d (the frames' 1/256 gain units)", raw);
+		}
+		return 0;
+	}
+	if (key_is(key, "LockAENow") || key_is(key, "UnlockAENow")) {
+		bool locked = key_is(key, "LockAENow");
+
+		if (s->ae_locked != locked) {
+			s->ae_locked = locked;
+			say("ae: %s", locked ? "AE locked" : "AE unlocked");
+		}
+		return 0;
+	}
+	if (key_is(key, "LockAWBNow") || key_is(key, "UnlockAWBNow")) {
+		bool locked = key_is(key, "LockAWBNow");
+
+		if (s->awb_locked != locked) {
+			s->awb_locked = locked;
+			if (locked) {
+				s->awb_locked_by_video = false;
+			}
+			say("awb: %s", locked ? "AWB locked" : "AWB unlocked");
+		}
+		return 0;
+	}
+	if (key_is(key, "VideoRecordingInProgress")) {
+		bool on = value != NULL && CFGetTypeID(value) == CFBooleanGetTypeID() ? CFBooleanGetValue(value) != 0 : false;
+
+		if (s->video_recording != on) {
+			s->video_recording = on;
+			if (on) {
+				bool want = camera_app_locks_wb_for_video();
+
+				say("stream: video recording started (Lock White Balance preference %s)", want ? "on" : "off");
+				if (want && !s->awb_locked) {
+					s->awb_locked = true;
+					s->awb_locked_by_video = true;
+					say("awb: AWB locked for video recording");
+				}
+			} else {
+				say("stream: video recording stopped");
+				if (s->awb_locked_by_video) {
+					s->awb_locked = false;
+					s->awb_locked_by_video = false;
+					say("awb: AWB unlocked after video recording");
+				}
+			}
+		}
+		return 0;
+	}
+	if (key_is(key, "ChromaNoiseReductionEnabled") || key_is(key, "TemporalNoiseReductionEnabled")) {
+		bool on = value != NULL && CFGetTypeID(value) == CFBooleanGetTypeID() ? CFBooleanGetValue(value) != 0 : false;
+
+		if (key_is(key, "ChromaNoiseReductionEnabled")) {
+			s->chroma_nr = on;
+		} else {
+			s->temporal_nr = on;
+		}
+		say("ae: %s noise reduction %s", key_is(key, "ChromaNoiseReductionEnabled") ? "chroma" : "temporal",
+		    on ? "on" : "off");
+		return 0;
+	}
+	if (key_is(key, "AEMeteringMode")) {
+		char text[64] = "";
+		bool center = false;
+
+		if (value != NULL && CFGetTypeID(value) == CFStringGetTypeID()) {
+			CFStringGetCString(value, text, sizeof(text), kCFStringEncodingUTF8);
+		} else if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			int64_t n = 0;
+			CFNumberGetValue(value, kCFNumberSInt64Type, &n);
+			snprintf(text, sizeof(text), "%lld", (long long)n);
+		}
+		center = strstr(text, "Face") != NULL || strstr(text, "Center") != NULL || strstr(text, "Spot") != NULL;
+		s->meter_center = center;
+		say("ae: AEMeteringMode \"%s\" (centre-weighted green %s)", text, center ? "on" : "off");
+		return 0;
+	}
+	if (key_is(key, "MaxIntegrationTime") || key_is(key, "LimitAERange")) {
+		say_once("stream: set (not used)", key, value);
 		return 0;
 	}
 	if (key_is(key, "MinimumFrameRate") || key_is(key, "MaximumFrameRate")) {
@@ -906,8 +1226,15 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
 			CFNumberGetValue(value, kCFNumberDoubleType, &fps);
 		}
-		*(key_is(key, "MinimumFrameRate") ? &s->min_fps : &s->max_fps) = fps;
-		say_once("stream: set", key, value);
+		if (key_is(key, "MinimumFrameRate")) {
+			if (s->min_fps != fps) {
+				s->min_fps = fps;
+				say("stream: MinimumFrameRate %.2f", fps);
+			}
+		} else if (s->max_fps != fps) {
+			s->max_fps = fps;
+			say("stream: MaximumFrameRate %.2f", fps);
+		}
 		return 0;
 	}
 	if (key_is(key, "VideoOutputConfigurations") || key_is(key, "VideoOutputsEnabled") || key_is(key, "VideoOutputHandlers")) {
@@ -965,16 +1292,57 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		pthread_mutex_unlock(&s->lock);
 		return 0;
 	}
+	if (key_is(key, "FlashMode")) {
+		/*
+		 * Camera.app sends the still flash as a string: ForceFlashOff, ForceFlashOn, and the
+		 * Auto/Off variants.  Numbers off=0, on=1, auto=2 are the older AVCaptureFlashMode values.
+		 */
+		char text[64] = "";
+		uint8_t mode = 0;
+
+		if (value != NULL && CFGetTypeID(value) == CFStringGetTypeID()) {
+			CFStringGetCString(value, text, sizeof(text), kCFStringEncodingUTF8);
+		} else if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			int64_t n = 0;
+			CFNumberGetValue(value, kCFNumberSInt64Type, &n);
+			snprintf(text, sizeof(text), "%lld", (long long)n);
+		}
+		if (strstr(text, "Off") != NULL || strcmp(text, "0") == 0) {
+			mode = 0;
+		} else if (strstr(text, "Auto") != NULL || strcmp(text, "2") == 0) {
+			mode = 2;
+		} else if (strstr(text, "On") != NULL || strcmp(text, "1") == 0) {
+			mode = 1;
+		}
+		pthread_mutex_lock(&s->lock);
+		s->flash_mode = mode;
+		pthread_mutex_unlock(&s->lock);
+		say("stream: FlashMode \"%s\" (%s)", text, mode == 1 ? "on" : mode == 2 ? "auto" : "off");
+		return 0;
+	}
 	if (key_is(key, "StillImageCaptureNow")) {
 		/*
 		 * The shutter: the capture graph's still image coordinator asks for a photograph by writing
 		 * this, with what it wants of it (how many pictures, the flash, the settings' number by which
 		 * it will know the frames again). One frame of the sensor goes to the StillImage output for
-		 * each ask.
+		 * each ask.  ForceFlashOn turns the flash LED on here; the worker lets two frames go by
+		 * before delivering the photograph and turns the LED off just before the still render, so
+		 * the exposure that becomes the photograph is taken after the LED is lit.
 		 */
+		bool flash;
+
 		pthread_mutex_lock(&s->lock);
 		s->stills_wanted++;
+		flash = s->flash_mode == 1;
+		if (flash) {
+			s->flash_on = true;
+			s->flash_wait = 2;
+			flash_level_set(s, 1.0f);
+		}
 		pthread_mutex_unlock(&s->lock);
+		if (flash) {
+			say("stream: still flash on (FlashMode ForceFlashOn), waiting %u frames", 2u);
+		}
 		say_once("stream: a photograph asked for", key, value);
 		return 0;
 	}
@@ -1008,10 +1376,29 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			af_window(s, value);
 		} else if (key_is(key, "LockAFNow")) {
 			s->af_locked = true;
+			s->af_lock_timeout_ms = 0;
 		} else if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
 		    key_is(key, "PeakTrackingFocusNow")) {
-			s->af_locked = false;
+			unsigned lock_ms = 0;
+			CFTypeRef command = value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID() ? value : NULL;
+			CFTypeRef cid = command != NULL ? CFDictionaryGetValue(command, CFSTR("CommandID")) : NULL;
+			int64_t command_id = 0;
+
+			s->focus_cmdid = cid != NULL && CFGetTypeID(cid) == CFNumberGetTypeID() &&
+			    CFNumberGetValue(cid, kCFNumberSInt64Type, &command_id) ? command_id : 0;
+
+			s->af_locked = key_is(key, "FocusNow") && focus_locks_after(value);
+			if (s->af_locked) {
+				lock_ms = focus_lock_timeout(value);
+				s->af_locked_at = mach_absolute_time();
+				s->af_lock_timeout_ms = lock_ms;
+			} else {
+				s->af_lock_timeout_ms = 0;
+			}
 			s->af_now = true;
+			if (s->af_locked) {
+				say("focus: this search, then locked as the app asks (LockAfterFocus, timeout %u ms)", lock_ms);
+			}
 		}
 		return 0;
 	}
@@ -1021,23 +1408,68 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 
 /* the flashlight: TorchLevel (0 to 1) as thousandths to the kernel's /dev/hakios-torch (torch=3) */
 static void
-torch_set(struct stream *s, CFTypeRef value)
+torch_level_set(struct stream *s, float level)
 {
-	float level = 0;
 	uint32_t thousandths;
+	ssize_t written;
 
-	if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
-		CFNumberGetValue(value, kCFNumberFloatType, &level);
-	}
 	level = level < 0 ? 0 : level > 1 ? 1 : level;
 	thousandths = (uint32_t)(level * 1000 + 0.5f);
 	if (s->torch < 0) {
 		s->torch = open("/dev/hakios-torch", O_WRONLY);
+		if (s->torch < 0) {
+			s->torch_level = 0;
+			say("the flashlight at %u of 1000 NOT TAKEN (no /dev/hakios-torch: %s)", thousandths, strerror(errno));
+			return;
+		}
 	}
-	if (s->torch < 0 || write(s->torch, &thousandths, sizeof(thousandths)) != (ssize_t)sizeof(thousandths)) {
-		say("the flashlight at %u of 1000 NOT TAKEN (no /dev/hakios-torch)", thousandths);
+	written = write(s->torch, &thousandths, sizeof(thousandths));
+	if (written != (ssize_t)sizeof(thousandths)) {
+		/* (the kernel refuses a write when it has given up its torch, e.g. battery too hot) */
+		if (thousandths == 0) {
+			s->torch_level = 0;        /* (off was asked: do not keep claiming it is lit) */
+		}
+		say("the flashlight at %u of 1000 NOT TAKEN (the kernel refused it: %s)", thousandths,
+		    written < 0 ? strerror(errno) : "short write");
 	} else {
+		s->torch_level = level;
 		say("the flashlight at %u of 1000", thousandths);
+	}
+}
+
+static void
+torch_set(struct stream *s, CFTypeRef value)
+{
+	float level = 0;
+
+	if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+		CFNumberGetValue(value, kCFNumberFloatType, &level);
+	}
+	torch_level_set(s, level);
+}
+
+/* the still photograph's flash: 0 off or the board's 450 mA pulse through /dev/hakios-flash */
+static void
+flash_level_set(struct stream *s, float level)
+{
+	uint32_t microamps;
+	ssize_t written;
+
+	level = level < 0 ? 0 : level > 1 ? 1 : level;
+	microamps = (uint32_t)(level * 450000.0f + 0.5f);
+	if (s->flash < 0) {
+		s->flash = open("/dev/hakios-flash", O_WRONLY);
+		if (s->flash < 0) {
+			say("the photo flash at %u mA NOT TAKEN (no /dev/hakios-flash: %s)", microamps / 1000, strerror(errno));
+			return;
+		}
+	}
+	written = write(s->flash, &microamps, sizeof(microamps));
+	if (written != (ssize_t)sizeof(microamps)) {
+		say("the photo flash at %u mA NOT TAKEN (the kernel refused it: %s)", microamps / 1000,
+		    written < 0 ? strerror(errno) : "short write");
+	} else {
+		say("the photo flash at %u mA", microamps / 1000);
 	}
 }
 
@@ -1571,7 +2003,8 @@ md_put(CFMutableDictionaryRef m, int key, CFTypeRef value)
 
 /* the frame's metadata, as H10ISP's stream gives them (see md_names) */
 static CFDictionaryRef
-frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *st, CFStringRef port)
+frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *st, CFStringRef port,
+	    int af_status, bool af_locked, bool af_stable, unsigned focus_pos, int64_t focus_cmdid)
 {
 	CFMutableDictionaryRef m;
 	double exposure = f->exposure_lines * (double)f->line_ns / 1e9, analog = f->gain_unity ? (double)f->gain / f->gain_unity : 1;
@@ -1593,13 +2026,24 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	md_put(m, MD_FRAME_RATE, number_f(fps));
 	md_put(m, MD_LUX, number_i((int64_t)(lux + 0.5)));
 	md_put(m, MD_SNR, number_f(40 - 10 * log10(total < 1 ? 1 : total)));
-	md_put(m, MD_AF_STATUS, number_i(0));
 	md_put(m, MD_FOCUSING, number_i(0));
 	md_put(m, MD_AE_STABLE, CFRetain(kCFBooleanTrue));
-	md_put(m, MD_AE_LOCKED, CFRetain(kCFBooleanFalse));
+	md_put(m, MD_AE_LOCKED, isp->ae_locked ? CFRetain(kCFBooleanTrue) : CFRetain(kCFBooleanFalse));
 	md_put(m, MD_AWB_STABLE, CFRetain(kCFBooleanTrue));
-	md_put(m, MD_AWB_LOCKED, CFRetain(kCFBooleanFalse));
-	md_put(m, MD_AF_LOCKED, CFRetain(kCFBooleanFalse));
+	md_put(m, MD_AWB_LOCKED, isp->wb_locked ? CFRetain(kCFBooleanTrue) : CFRetain(kCFBooleanFalse));
+	/*
+	 * Focus state as CMCapture consumes it: 2 while the lens searches or settles,
+	 * 4 while parked.  AFStable is a CFBoolean; FocusNowCommandID must be echoed
+	 * for the autofocus processor to confirm a FocusNow command it received.
+	 */
+	if (af_status >= 0) {
+		md_put(m, MD_AF_STATUS, number_i(af_status));
+		md_put(m, MD_AF_LOCKED, af_locked ? CFRetain(kCFBooleanTrue) : CFRetain(kCFBooleanFalse));
+		md_put(m, MD_AF_STABLE, af_stable ? CFRetain(kCFBooleanTrue) : CFRetain(kCFBooleanFalse));
+		md_put(m, MD_CURRENT_FOCUS, number_i((int64_t)focus_pos));
+		md_put(m, MD_FOCUS_CMDID, focus_cmdid != 0 ? number_i(focus_cmdid) : number_i32(FOCUS_CMDID_IDLE));
+	}
+	md_put(m, MD_FOCUS_PEAKS, md_focus_peaks != NULL ? CFRetain(md_focus_peaks) : NULL);
 	/*
 	 * The zoom the picture was made with: the source node takes it for what the ISP applied
 	 * (-[BWMultiStreamCameraSourceNode _ispAppliedZoomFactorFromSampleBufferMetadataDictionary:outputIndex:])
@@ -1714,6 +2158,23 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		}
 		usleep(200);
 	}
+	if (job.still && job.isp->denoise > 0.0f) {
+		uint8_t *py = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+		uint8_t *puv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+
+		if (py != NULL && puv != NULL) {
+			mach_timebase_info_data_t dtb;
+			uint64_t dbegan = mach_absolute_time();
+
+			isp_denoise_still(job.isp, py, CVPixelBufferGetBytesPerRowOfPlane(pb, 0), puv,
+			    CVPixelBufferGetBytesPerRowOfPlane(pb, 1), width, height);
+			mach_timebase_info(&dtb);
+			say("StillImage: HyperOS %s denoise strength %.2f in %.0f ms",
+			    job.f->sensor == SENSOR_ULTRA ? "UltraWide" : job.f->sensor == SENSOR_TELE ? "Tele" :
+			    job.f->sensor == SENSOR_FRONT ? "Front" : "REAR_MAIN",
+			    job.isp->denoise, (double)(mach_absolute_time() - dbegan) * dtb.numer / dtb.denom / 1e6);
+		}
+	}
 	if (job.still) {
 		static mach_timebase_info_data_t tb;
 
@@ -1777,6 +2238,80 @@ lux_index(const struct isp *isp, const struct hakios_camera_frame *f)
 }
 
 /*
+ * (2027-01-01) HyperOS's REAR_MAIN ModelAlgo4K denoise strength as a function of sensor gain
+ * (svq_config.json: sensor_gain_ranges 0..256 in 1/16x steps; 0.63 at low gain to 0.88 at 16x).
+ * The table is the phone's own; the still ISP uses it as the blend strength of its spatial filter.
+ */
+static float
+svq_denoise_strength(const struct hakios_camera_frame *f)
+{
+	static const struct { unsigned max_gain; float strength; } table[] = {
+		{ 36, 0.63f }, { 80, 0.68f }, { 140, 0.73f }, { 180, 0.80f },
+		{ 220, 0.83f }, { 240, 0.85f }, { 256, 0.88f },
+	};
+	double analog = f->gain_unity ? (double)f->gain / f->gain_unity : 1.0;
+	unsigned gi = (unsigned)(analog * 16.0 + 0.5), i;
+
+	if (gi > 256) {
+		gi = 256;
+	}
+	for (i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+		if (gi <= table[i].max_gain) {
+			return table[i].strength;
+		}
+	}
+	return table[sizeof(table) / sizeof(table[0]) - 1].strength;
+}
+
+/*
+ * (2027-01-01) The other rear lenses have no ModelAlgo4K gain-to-strength table of their own.
+ * HyperOS's ainr_v1_params.json gives their AINR noise models (ISO lists, calib_k, calib_b;
+ * K_norm is 8 like the wide sensor).  At a mid-grey linear signal of 0.18 the noise variance
+ * is k * 0.18 + b.  The thresholds below are the analog gains at which each lens's variance
+ * equals the wide sensor's at the gain-index thresholds of the REAR_MAIN table above
+ * (36, 80, 140, 180, 220, 240, 256), found by linearly interpolating both calibration curves.
+ * They therefore reuse the same 0.63..0.88 strengths for the same noise level.  The ultra-wide
+ * uses its UltraWide (OV50M) curve and the telephoto its Tele2 (S5KGN8) curve.  HyperOS has
+ * no separate front-camera AINR model; the front is also an OV50M, so it uses the UltraWide
+ * OV50M curve as the available fallback (and is marked Front in the still log).
+ */
+static float
+hyperos_denoise_strength(const struct hakios_camera_frame *f)
+{
+	static const struct { float max_gain, strength; } ultra[] = {
+		{ 0.11733f, 0.63f }, { 0.99010f, 0.68f }, { 2.19639f, 0.73f }, { 2.50536f, 0.80f },
+		{ 3.21019f, 0.83f }, { 3.59129f, 0.85f }, { 3.89618f, 0.88f },
+	};
+	static const struct { float max_gain, strength; } tele[] = {
+		{ 1.37148f, 0.63f }, { 2.89727f, 0.68f }, { 5.02293f, 0.73f }, { 5.55938f, 0.80f },
+		{ 6.80420f, 0.83f }, { 7.50530f, 0.85f }, { 8.06559f, 0.88f },
+	};
+	const struct { float max_gain, strength; } *table;
+	size_t n, i;
+	double analog;
+
+	if (f->sensor == SENSOR_WIDE) {
+		return svq_denoise_strength(f);
+	}
+	if (f->sensor == SENSOR_ULTRA || f->sensor == SENSOR_FRONT) {
+		table = ultra;
+		n = sizeof(ultra) / sizeof(ultra[0]);
+	} else if (f->sensor == SENSOR_TELE) {
+		table = tele;
+		n = sizeof(tele) / sizeof(tele[0]);
+	} else {
+		return 0.0f;
+	}
+	analog = f->gain_unity ? (double)f->gain / f->gain_unity : 1.0;
+	for (i = 0; i < n; i++) {
+		if (analog <= table[i].max_gain) {
+			return table[i].strength;
+		}
+	}
+	return table[n - 1].strength;
+}
+
+/*
  * The light's colour temperature: where the white balance is on the line of the tuning's reference
  * lights; without them, guessed from how much more the blue is raised than the red, by what is typical of a phone's sensor --
  * blue's gain over red's about 0.8 in daylight (6500 K), 1.3 under a fluorescent tube (4000 K), 2 under
@@ -1807,32 +2342,202 @@ colour_temperature(const struct isp *isp)
 
 /*
  * Focus, where the camera has a lens motor (the frames' focus is a position, not HAKIOS_CAMERA_NO_FOCUS:
- * the wide camera's): by contrast, as there is nothing else to go by -- the sensor's phase-detection
- * pixels are not read. A search climbs from where the lens is: a step of AF_STEP one way, on that way
- * while the middle of the picture gets sharper, back the other way if the first step was not, until
- * two steps in a row are less sharp than the sharpest (or the travel, AF_NEAR to AF_FAR, ends); then
- * around the sharpest in steps of AF_FINE, and there it stays. Each place is measured two frames after
- * the lens was told to go there (it settles in less than one). The lens is only ever moved a step at a
- * time: thrown across its travel it knocked, audibly, against its stop at 0. In focus, it stays until
- * the middle has been a good deal less sharp or quite differently lit for a second, and then until
- * the picture has kept still for a third of one: no searching while the phone is being moved.
+ * all four lenses now): by contrast, as there is nothing else to go by -- the sensor's phase-detection
+ * pixels are not read. A search climbs from where the lens is: one coarse step (the lens's HyperOS
+ * step_size_table_large, selected by its step_index_table) one way, on that way while the middle of
+ * the picture gets sharper, back the other way if the first step was not, until two steps in a row are
+ * less sharp than the sharpest (or the travel, AF_NEAR to AF_FAR, ends); then around the sharpest in
+ * steps of the lens's HyperOS step_size_table_small for number_of_fine_search_step steps each side, a
+ * final pass in steps of that times fine_search_step_ratio over refine_center_range_gap each side,
+ * and there it stays. Each place is measured two frames after the lens was told to go there (it
+ * settles in less than one). The lens is only ever moved a step at a time: thrown across its travel it
+ * knocked, audibly, against its stop at 0. In focus, it stays until the middle has been a good deal
+ * less sharp or quite differently lit for a second, and then until the picture has kept still for a
+ * third of one: no searching while the phone is being moved.
  * A focus asked for (a tap: AutoFocusNow, on the window AFWindowParams gave) sweeps instead: the
- * lens is walked to the nearer end of its travel, then measured towards the other in steps of
- * AF_STEP until it is past the sharpest (two steps in a row well under it), then around the sharpest
- * -- it finds what was tapped however far out of focus it was, where the climb gave up on the flat
- * of the curve.
+ * lens is walked to the nearer end of its travel, then measured towards the other in the lens's coarse
+ * steps until it is past the sharpest (two steps in a row well under it), then around the sharpest --
+ * it finds what was tapped however far out of focus it was, where the climb gave up on the flat of the
+ * curve.
  */
-enum { AF_WATCH, AF_STEADY, AF_CLIMB, AF_SWEEP, AF_FINE_SEARCH, AF_SETTLE };
+enum { AF_WATCH, AF_STEADY, AF_TOF_MOVE, AF_CLIMB, AF_SWEEP, AF_FINE_SEARCH, AF_SETTLE };
 #define AF_NEAR         16              /* (off the stop at 0) */
 #define AF_FAR          768             /* (its module file's actuator region goes to 700; near 1023 the PM8008i's LDO5 said over-current) */
-#define AF_STEP         48
-#define AF_FINE         12
+/* (12-30) ToF pre-position: below 100 mm is a desk/finger, not a telephoto subject; the exact GN8
+ * ends come from its EEPROM (hw.sensors.tele_cal).  Within half a coarse step the image climb is used
+ * straight away (no extra pre-move). */
+#define TOF_POS_DEADBAND 24
+
+/*
+ * (2027-01-01) The HyperOS AF search tuning of every lens, from the phone's own
+ * /odm/etc/camera/mi_tuning/popsicle_ofilm_<module>_i.bin (the MI_TUNING_AF
+ * protobuf schema is embedded in libstats.afalgo.so):
+ *
+ *   AfArbiter.searching_cfg: step_index_table, step_size_table_large,
+ *       step_size_table_small, number_of_fine_search_step,
+ *       fine_search_step_ratio, refine_center_range_gap
+ *   AfMiafCore.focus_distance_cfg: MaxStep, HyperIdx
+ *
+ * HyperOS counts lens positions in "steps" from 0 at the near end to MaxStep at
+ * the far end.  Our positions run the other way, 0 (far) .. AF_FAR (near) over
+ * the module's EEPROM DAC range, so a HyperOS step s becomes s * AF_FAR /
+ * MaxStep positions (rounded) and a HyperOS table threshold p applies at our
+ * position AF_FAR * (MaxStep - p) / MaxStep.  HyperOS's CAF/PDAF search uses
+ * large/medium/small step tables and then a fine search of
+ * number_of_fine_search_step steps at fine_search_step_ratio of the current
+ * step.  This contrast search has one coarse and two finer stages, so the
+ * tables map as: coarse = step_size_table_large selected by step_index_table,
+ * fine = step_size_table_small, final = fine * fine_search_step_ratio.  The
+ * fine pass sweeps number_of_fine_search_step fine steps each side; the final
+ * pass sweeps the same number of final steps, capped by refine_center_range_gap.
+ * The front
+ * and ultra-wide actuators have only about 160-170 DAC counts over our 768
+ * positions, so one DAC count is 5 positions there: their final step is kept
+ * at >= 5 positions or a move would not always change the actuator.
+ *
+ * The telephoto is special: HyperOS drives it from a ToF prior and PDAF, and
+ * its SearchingCfg carries tof_range_step_index_table / tof_range_gain_table,
+ * tof_near_invalid_distance 200 mm, tof_target_margin_switch_to_center_pd
+ * 600, and AfExtend near/far triggers at 400/10000 mm.  Our HAL does jump to
+ * the ToF position and only refines locally when the ToF range is valid.  The
+ * ToF stream has reported valid ranges (status 0/5/6); a no-measurement reply
+ * (8191 mm / range status 255) falls back to the contrast search.  Its 60-step
+ * large table (26 positions)
+ * is too coarse for that lens's narrow depth of field; use HyperOS's
+ * step_size_table_medium (14 -> 6 positions) as the telephoto's coarse step,
+ * step_size_table_small (7 -> 3 positions) as its fine step, and
+ * number_of_fine_search_step=5 final steps of 7*0.25 -> 1 position each side
+ * (refine_center_range_gap=50 only caps the final radius).
+ * Each lens's minimum accepted ToF distance comes from its
+ * SearchingCfg.tof_near_invalid_distance (wide 100, ultra 55, tele 200 mm).
+ *
+ * The other HyperOS fields (target_step_table, hyper_same_gap_threshold,
+ * pd_std_table, the ToF range tables and the PDAF/depth switches) drive PDAF or
+ * depth logic this contrast search does not have; they are not applied here.
+ */
+struct af_lens_tune {
+	uint16_t        max_step;
+	uint16_t        step_index[4];
+	uint8_t         step_large[4];
+	uint8_t         step_medium[4];
+	uint8_t         step_small[4];
+	uint8_t         coarse_medium;  /* (telephoto contrast fallback: use the medium table) */
+	uint8_t         fine_steps;
+	uint8_t         fine_ratio_pct; /* (hundredths: 25 = 0.25) */
+	uint8_t         refine_gap;
+	uint8_t         dac_min_step;
+	uint16_t        tof_min_mm;
+};
+
+static const struct af_lens_tune af_lens_tunes[] = {
+	[SENSOR_WIDE] = {
+		.max_step = 899, .step_index = { 0, 300, 500, 600 },
+		.step_large = { 60, 60, 60, 60 }, .step_medium = { 30, 30, 30, 30 },
+		.step_small = { 15, 15, 15, 15 }, .coarse_medium = 0,
+		.fine_steps = 5, .fine_ratio_pct = 25, .refine_gap = 50, .dac_min_step = 1, .tof_min_mm = 100,
+	},
+	[SENSOR_FRONT] = {
+		.max_step = 399, .step_index = { 0, 100, 200, 300 },
+		.step_large = { 30, 20, 20, 30 }, .step_medium = { 15, 15, 15, 15 },
+		.step_small = { 10, 10, 10, 10 }, .coarse_medium = 0,
+		.fine_steps = 5, .fine_ratio_pct = 25, .refine_gap = 50, .dac_min_step = 5, .tof_min_mm = 200,
+	},
+	[SENSOR_ULTRA] = {
+		.max_step = 399, .step_index = { 100, 270, 320, 350 },
+		.step_large = { 30, 20, 10, 30 }, .step_medium = { 20, 20, 10, 20 },
+		.step_small = { 4, 4, 4, 4 }, .coarse_medium = 0,
+		.fine_steps = 5, .fine_ratio_pct = 25, .refine_gap = 20, .dac_min_step = 5, .tof_min_mm = 55,
+	},
+	[SENSOR_TELE] = {
+		.max_step = 1799, .step_index = { 0, 600, 1000, 1200 },
+		.step_large = { 60, 60, 60, 60 }, .step_medium = { 14, 14, 14, 14 },
+		.step_small = { 7, 7, 7, 7 }, .coarse_medium = 1,
+		.fine_steps = 5, .fine_ratio_pct = 25, .refine_gap = 50, .dac_min_step = 1, .tof_min_mm = 200,
+	},
+};
+
+static const struct af_lens_tune *
+af_tune_for(unsigned sensor)
+{
+	if (sensor >= SENSOR_WIDE && sensor <= SENSOR_TELE && af_lens_tunes[sensor].max_step != 0) {
+		return &af_lens_tunes[sensor];
+	}
+	return &af_lens_tunes[SENSOR_WIDE];
+}
+
+/* one of HyperOS's four-entry, position-indexed step tables, in our 0..AF_FAR positions */
+static unsigned
+af_tune_step(const struct af_lens_tune *t, unsigned pos, const uint8_t value[4])
+{
+	uint32_t hpos;
+	unsigned i = 0, j;
+
+	if (pos > AF_FAR) {
+		pos = AF_FAR;
+	}
+	hpos = (uint32_t)t->max_step * (AF_FAR - pos) / AF_FAR;
+	for (j = 1; j < 4; j++) {
+		if (hpos >= t->step_index[j]) {
+			i = j;
+		}
+	}
+	return ((unsigned)value[i] * AF_FAR + t->max_step / 2) / t->max_step;
+}
+
+static unsigned
+af_coarse_step(const struct af_lens_tune *t, unsigned pos)
+{
+	unsigned s = af_tune_step(t, pos, t->coarse_medium ? t->step_medium : t->step_large);
+
+	return s > 0 ? s : 1;
+}
+
+static unsigned
+af_fine_step(const struct af_lens_tune *t, unsigned pos)
+{
+	unsigned s = af_tune_step(t, pos, t->step_small);
+
+	return s > 0 ? s : 1;
+}
+
+/* the final pass's step: the small table's step times HyperOS's fine_search_step_ratio */
+static unsigned
+af_final_step(const struct af_lens_tune *t, unsigned pos)
+{
+	unsigned s = (af_fine_step(t, pos) * t->fine_ratio_pct + 50) / 100;
+
+	if (s < t->dac_min_step) {
+		s = t->dac_min_step;
+	}
+	return s > 0 ? s : 1;
+}
+
+/* number_of_fine_search_step fine steps each side of the coarse peak */
+static unsigned
+af_fine_radius(const struct af_lens_tune *t, unsigned pos)
+{
+	return af_fine_step(t, pos) * t->fine_steps;
+}
+
+/* number_of_fine_search_step final steps each side, capped by refine_center_range_gap */
+static unsigned
+af_final_radius(const struct af_lens_tune *t, unsigned pos)
+{
+	unsigned s = af_final_step(t, pos);
+	unsigned r = s * t->fine_steps;
+	unsigned cap = ((unsigned)t->refine_gap * AF_FAR + t->max_step / 2) / t->max_step;
+
+	if (r > cap) {
+		r = cap;
+	}
+	return r < s ? s : r;
+}
 
 struct af {
 	int             state;
 	uint32_t        at, target;     /* where the lens was told to go; where it is going a step at a time */
 	unsigned        wait;           /* frames before the next measurement */
-	unsigned        settle;         /* (the tele actuator's 100 ms move: frames added after every move) */
+	unsigned        settle;         /* (extra frames after a move; the tele's kernel move polls the actuator ready, so 0) */
 	int             way;            /* +1 nearer, -1 further */
 	bool            turned;
 	unsigned        worse;          /* steps in a row less sharp than the sharpest */
@@ -1844,10 +2549,45 @@ struct af {
 	unsigned        unlike, steady, steps;
 	bool            now;            /* asked for: no waiting for the picture to keep still */
 	bool            sweep;          /* ... and the whole travel measured */
+	int             wait_override;  /* frames to skip per AF move: 0 the fastest (default), 1 the old one-frame guard */
+	bool            skip_fine;      /* stress test: stop after the coarse climb */
+	bool            skip_final;     /* stress test: stop after the +-24 step-8 scan */
+	bool            skip_tof;       /* cam_af_tune tof=0: no ToF pre-position (A/B) */
+	uint32_t        tof_override_mm; /* cam_af_tune tof_mm=N: test the HAL with a fixed range */
+	bool            tof_full;       /* cam_af_tune tof_full=1: old full image climb after ToF (A/B) */
+	bool            tof_ref_valid;  /* the ToF range the lens was last focused at */
+	uint32_t        tof_ref_mm;
+	uint32_t        tof_cand_mm;    /* a different range being confirmed */
+	unsigned        tof_changed;    /* frames it has held */
+	unsigned        tof_sensor;     /* the sensor tof_ref_mm belongs to */
+	unsigned        watch_skip;     /* frames skipped between AF_WATCH measurements */
+	unsigned        tof_watch_skip; /* AF_WATCH measurements skipped between ToF readings */
 	float           sum_sharpness, sum_level;
 	unsigned        measured;
 	uint64_t        moved_at;       /* when the last focus command was written */
+	unsigned        coarse;         /* this lens's current coarse step, from its HyperOS tables */
 };
+
+struct focus_cmdid_echo {
+	int64_t         id;             /* the command being answered; 0 once its search is done */
+	bool            search_seen;    /* its search has run: a pre-search frame is not its end */
+};
+
+static int64_t
+focus_cmdid_echo_frame(struct focus_cmdid_echo *echo, int64_t arrived, bool searching)
+{
+	if (arrived != 0) {
+		echo->id = arrived;
+		echo->search_seen = false;
+	}
+	if (searching) {
+		echo->search_seen = true;
+	} else if (echo->search_seen) {
+		echo->id = 0;
+		echo->search_seen = false;
+	}
+	return echo->id;
+}
 
 static int64_t
 ms_between(uint64_t then, uint64_t now)
@@ -1860,21 +2600,264 @@ ms_between(uint64_t then, uint64_t now)
 	return ((int64_t)now - (int64_t)then) * (int64_t)tb.numer / (int64_t)tb.denom / 1000000;
 }
 
+/*
+ * (2026-12-30) A stress-test switch for the AF frame schedule, read when a search begins.  The file
+ * is /private/var/tmp/cam_af_tune and is optional; without it a move waits no extra frame (the
+ * fastest schedule), and the file can restore the old guard for comparison:
+ *   wait=1    let one frame go by before measuring after a move
+ *   fine=0    stop after the coarse climb (no fine passes at all)
+ *   final=0   stop after the +-24 step-8 scan (no step-2 refinement)
+ *   tof=0     no ToF pre-position: the old contrast climb from the lens's present position
+ *   tof_mm=N  test injection: behave as if the ToF range were N mm (100..5000 is usable; 0 off)
+ *   tof_full=1 after the ToF position use the old full image climb, not the local fine scans
+ * The camera process reads it once when a camera starts and again when the lens changes, not on every AF frame.
+ */
+static void
+af_read_tune(struct af *af)
+{
+	char text[160];
+	const char *p;
+	ssize_t n;
+	int fd;
+
+	af->wait_override = 0;
+	af->skip_fine = false;
+	af->skip_final = false;
+	af->skip_tof = false;
+	af->tof_override_mm = 0;
+	af->tof_full = false;
+	fd = open("/private/var/tmp/cam_af_tune", O_RDONLY);
+	if (fd < 0) {
+		return;
+	}
+	n = read(fd, text, sizeof(text) - 1);
+	close(fd);
+	if (n <= 0) {
+		return;
+	}
+	text[n] = '\0';
+	p = strstr(text, "wait=");
+	if (p != NULL) {
+		af->wait_override = atoi(p + 5);
+		if (af->wait_override < 0) {
+			af->wait_override = 0;
+		} else if (af->wait_override > 5) {
+			af->wait_override = 5;
+		}
+	}
+	if (strstr(text, "fine=0") != NULL) {
+		af->skip_fine = true;
+	}
+	if (strstr(text, "final=0") != NULL) {
+		af->skip_final = true;
+	}
+	if (strstr(text, "tof=0") != NULL) {
+		af->skip_tof = true;
+	}
+	if (strstr(text, "tof_full=1") != NULL) {
+		af->tof_full = true;
+	}
+	if ((p = strstr(text, "tof_mm=")) != NULL) {
+		unsigned long forced = strtoul(p + 7, NULL, 0);
+		if (forced > 0 && forced <= 10000) {
+			af->tof_override_mm = (uint32_t)forced;
+		}
+	}
+}
+
+
+/*
+ * (2027-01-01) Every rear camera's starting position from the VL53L1 ToF's single-point range.  The
+ * EEPROM stores each module's focus points as a chart distance (cm) with the DAC that focuses
+ * there; the kernel's hw.sensors.focus_cal gives the streaming lens's points in mm, farthest first.
+ * A lens focuses by dioptres (1/distance), so interpolate the target DAC in 1/distance between the
+ * two calibration points that surround the ToF range, then map the DAC onto the userland position
+ * 0 (far) .. AF_FAR (near) linearly (camera_sm8850.c's lens_code_at/pd9302ab_dac/tele_lens_dac do
+ * the reverse).  The front camera has no ToF; its module's hw.sensors.focus_cal is never used here.
+ * The single-point ToF has its own FOV, so this is only a starting point: the image climb (or the
+ * local fine scan when it is close) refines it.  A missing sysctl or an uncalibrated lens leaves
+ * the old contrast search to do the whole job.
+ */
+static int
+tof_position(unsigned sensor, uint32_t *tof_mm, unsigned *tof_range_status, unsigned *tof_seq, uint32_t force_mm,
+    unsigned min_mm)
+{
+	char text[384], cal[256], *p, *e;
+	size_t n = sizeof(text), cn = sizeof(cal);
+	int mm = -1, pos;
+	unsigned range_status = 0xff, seq = 0;
+	unsigned long vals[2 + 12];
+	unsigned nv = 0, count, i;
+	uint32_t dist_mm[6], dac[6];
+	float dioptre, d0, dn, t;
+	bool injected = force_mm != 0;
+
+	if (tof_mm != NULL) {
+		*tof_mm = 0;
+	}
+	if (tof_range_status != NULL) {
+		*tof_range_status = 0xff;
+	}
+	if (tof_seq != NULL) {
+		*tof_seq = 0;
+	}
+	if (injected) {
+		mm = (int)force_mm;
+		range_status = 0;
+		say("focus: ToF test injection %u mm", force_mm);
+	} else if (sysctlbyname("hw.sensors.tof", text, &n, NULL, 0) != 0) {
+		say("focus: hw.sensors.tof read failed: %s", strerror(errno));
+		return -1;
+	} else if (sscanf(text, "%d %u %*u %u %*u", &mm, &range_status, &seq) < 3) {
+		say("focus: hw.sensors.tof malformed: %.120s", text);
+		return -1;
+	}
+	if (tof_mm != NULL && mm > 0) {
+		*tof_mm = (uint32_t)mm;
+	}
+	if (tof_range_status != NULL) {
+		*tof_range_status = range_status;
+	}
+	if (tof_seq != NULL) {
+		*tof_seq = seq;
+	}
+	if (mm < (int)min_mm || mm > 5000 ||
+	    !(range_status == 0 || range_status == 5 || range_status == 6)) {
+		if (!injected) {
+			say("focus: ToF %d mm, range status %u rejected (need %u..5000 mm, status 0/5/6)",
+			    mm, range_status, min_mm);
+		}
+		return -1;
+	}
+	if (sysctlbyname("hw.sensors.focus_cal", cal, &cn, NULL, 0) != 0) {
+		say("focus: hw.sensors.focus_cal read failed: %s", strerror(errno));
+		return -1;
+	}
+	if (cn == 0 || cn >= sizeof(cal)) {
+		say("focus: hw.sensors.focus_cal has an unexpected length %zu", cn);
+		return -1;
+	}
+	cal[cn] = '\0';
+	p = cal;
+	while (*p != '\0' && nv < sizeof(vals) / sizeof(vals[0])) {
+		unsigned long v;
+
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+			p++;
+		}
+		if (*p == '\0') {
+			break;
+		}
+		errno = 0;
+		v = strtoul(p, &e, 10);
+		if (e == p || errno != 0) {
+			break;
+		}
+		vals[nv++] = v;
+		p = e;
+	}
+	if (nv < 4) {
+		say("focus: hw.sensors.focus_cal malformed: %.120s", cal);
+		return -1;
+	}
+	if (vals[0] != sensor) {
+		say("focus: hw.sensors.focus_cal is for sensor %lu, the frame's is %u", vals[0], sensor);
+		return -1;
+	}
+	count = (unsigned)vals[1];
+	if (count < 2 || count > 6 || nv < 2 + 2 * count) {
+		say("focus: hw.sensors.focus_cal malformed: %.120s", cal);
+		return -1;
+	}
+	for (i = 0; i < count; i++) {
+		dist_mm[i] = (uint32_t)vals[2 + 2 * i];
+		dac[i] = (uint32_t)vals[3 + 2 * i];
+		if (dist_mm[i] == 0 || (i > 0 && (dist_mm[i] >= dist_mm[i - 1] || dac[i] <= dac[i - 1]))) {
+			say("focus: hw.sensors.focus_cal is not far..near: %.120s", cal);
+			return -1;
+		}
+	}
+	dioptre = 1000.0f / (float)mm;
+	d0 = 1000.0f / (float)dist_mm[0];
+	dn = 1000.0f / (float)dist_mm[count - 1];
+	if (dioptre <= d0) {
+		t = 0.0f;
+	} else if (dioptre >= dn) {
+		t = 1.0f;
+	} else {
+		float da, db, dac_at;
+		unsigned seg = 0;
+
+		while (seg + 2 < count && dioptre > 1000.0f / (float)dist_mm[seg + 1]) {
+			seg++;
+		}
+		da = 1000.0f / (float)dist_mm[seg];
+		db = 1000.0f / (float)dist_mm[seg + 1];
+		dac_at = (float)dac[seg] + ((float)dac[seg + 1] - (float)dac[seg]) * (dioptre - da) / (db - da);
+		t = (dac_at - (float)dac[0]) / ((float)dac[count - 1] - (float)dac[0]);
+	}
+	if (t < 0.0f) {
+		t = 0.0f;
+	} else if (t > 1.0f) {
+		t = 1.0f;
+	}
+	pos = (int)(t * (float)AF_FAR + 0.5f);
+	if (pos < AF_NEAR) {
+		pos = AF_NEAR;
+	} else if (pos > AF_FAR) {
+		pos = AF_FAR;
+	}
+	return pos;
+}
+
+/*
+ * (2027-01-01) A quiet ToF reading for the in-focus watch: it accepts the same range statuses
+ * (0, 5, 6) and per-lens minimum as tof_position(), honours the cam_af_tune tof_mm=N injection, and
+ * does not log rejected ranges (the watch calls it for every processed frame).
+ */
+static bool
+tof_range_now(const struct af *af, unsigned min_mm, uint32_t *mm)
+{
+	char text[128];
+	size_t n = sizeof(text);
+	int v = -1;
+	unsigned status = 0xff;
+
+	if (af->tof_override_mm != 0) {
+		if (af->tof_override_mm < min_mm || af->tof_override_mm > 5000) {
+			return false;
+		}
+		*mm = af->tof_override_mm;
+		return true;
+	}
+	if (sysctlbyname("hw.sensors.tof", text, &n, NULL, 0) != 0 || sscanf(text, "%d %u %*u", &v, &status) < 2) {
+		return false;
+	}
+	if (v < (int)min_mm || v > 5000 || !(status == 0 || status == 5 || status == 6)) {
+		return false;
+	}
+	*mm = (uint32_t)v;
+	return true;
+}
+
 static void
 af_go(int device, struct af *af, uint32_t target)
 {
 	struct hakios_camera_command c = { .command = HAKIOS_CAMERA_FOCUS };
+	const uint32_t step = af->coarse > 0 ? af->coarse : 1u;
 
 	af->target = target < AF_NEAR ? AF_NEAR : target > AF_FAR ? AF_FAR : target;
-	c.a = af->at < af->target ? (af->target - af->at > AF_STEP ? af->at + AF_STEP : af->target) :
-	    (af->at - af->target > AF_STEP ? af->at - AF_STEP : af->target);
+	c.a = af->at < af->target ? (af->target - af->at > step ? af->at + step : af->target) :
+	    (af->at - af->target > step ? af->at - step : af->target);
 	af->at = c.a;
 	/*
 	 * The lens settles in a few milliseconds; what is spoilt is the frame being exposed while it moved
-	 * (written at a frame's end, the next one's exposure has begun): one frame let go by before a
-	 * measurement, none on the way.
+	 * (written at a frame's end, the next one's exposure has begun).  The old schedule let one frame go
+	 * by before a measurement; the stress-tested default takes even that away (wait=0), with the file
+	 * switch able to restore the one-frame guard.
 	 */
-	af->wait = (af->at == af->target ? 1 : 0) + af->settle;
+	af->wait = af->wait_override >= 0 ? (unsigned)af->wait_override :
+	    (af->at == af->target ? 1 : 0) + af->settle;
 	af->steps++;
 	af->sum_sharpness = af->sum_level = 0;
 	af->measured = 0;
@@ -1887,8 +2870,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 {
 	float level, sharpness;
 	const bool tele = f->sensor == SENSOR_TELE;
-	const unsigned fine = tele ? (af->fine_final ? 2u : 8u) : (unsigned)AF_FINE;
-	const unsigned fine_radius = tele ? (af->fine_final ? 4u : (unsigned)AF_STEP / 2u) : (unsigned)(2 * AF_FINE);
+	const struct af_lens_tune *tune = af_tune_for(f->sensor);
 	unsigned needed = f->gain >= 16 * f->gain_unity ? 2 : 1;      /* (in the dark, two frames to a measurement) */
 
 	if (f->focus == HAKIOS_CAMERA_NO_FOCUS) {
@@ -1897,6 +2879,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 	if (af->at == 0 && af->target == 0) {
 		af->at = af->target = f->focus;         /* (where the kernel put it) */
 	}
+	af->coarse = af_coarse_step(tune, af->at);
 	if (af->wait > 0) {
 		af->wait--;
 		return;
@@ -1904,6 +2887,20 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 	if (af->at != af->target) {
 		af_go(device, af, af->target);          /* (the next step of a longer way) */
 		return;
+	}
+	/*
+	 * Watching for a scene change does not need a measurement every processed frame: at 60 fps the
+	 * contrast watch runs every other frame (30 Hz), and the ToF watch only every other watch frame
+	 * (about 15 Hz, close to the ToF stream's own 10 Hz).  Three confirmations still take about 0.2-0.3 s.
+	 */
+	if (af->state == AF_WATCH) {
+		if (af->watch_skip > 0) {
+			af->watch_skip--;
+			return;
+		}
+		af->watch_skip = 1;
+	} else {
+		af->watch_skip = 0;
 	}
 	sharpness = frame_is_nv12(f) ? nv12_sharpness(f, raw, window[0], window[1], window[2], window[3], &level) :
 	    isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
@@ -1918,12 +2915,65 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 	af->measured = 0;
 	switch (af->state) {
 	case AF_WATCH:
-		if (locked || (af->sharpness > 0 && sharpness > af->sharpness * 0.6f && level > af->level * 0.7f &&
+	{
+		bool tof = false;
+
+		/*
+		 * (2027-01-01) ToF also watches an in-focus scene: a subject that moves a good deal closer or
+		 * further while the contrast stays put (a flat wall) must not leave the lens where it was.
+		 * Three processed frames and a range within 10 % (at least 50 mm) of the first confirm a change;
+		 * a tap-locked lens is not moved.
+		 */
+		if (af->tof_watch_skip > 0) {
+			af->tof_watch_skip--;
+		} else if (!locked && f->sensor != SENSOR_FRONT && !af->skip_tof) {
+			uint32_t tmm;
+
+			af->tof_watch_skip = 1;
+			if (af->tof_sensor != f->sensor) {
+				af->tof_sensor = f->sensor;
+				af->tof_ref_valid = false;
+				af->tof_changed = 0;
+			}
+			if (tof_range_now(af, tune->tof_min_mm, &tmm)) {
+				if (!af->tof_ref_valid) {
+					af->tof_ref_mm = tmm;
+					af->tof_ref_valid = true;
+					af->tof_changed = 0;
+				} else {
+					uint32_t diff = tmm > af->tof_ref_mm ? tmm - af->tof_ref_mm : af->tof_ref_mm - tmm;
+					uint32_t cand = tmm > af->tof_cand_mm ? tmm - af->tof_cand_mm : af->tof_cand_mm - tmm;
+					uint32_t near = af->tof_cand_mm / 10 > 50 ? af->tof_cand_mm / 10 : 50;
+
+					if (diff > 100 && diff * 8 > af->tof_ref_mm) {
+						if (af->tof_changed > 0 && cand <= near) {
+							af->tof_changed++;
+						} else {
+							af->tof_cand_mm = tmm;
+							af->tof_changed = 1;
+						}
+						if (af->tof_changed >= 3) {
+							say("focus: ToF moved %u -> %u mm while in focus; a new search", af->tof_ref_mm, tmm);
+							af->tof_changed = 0;
+							af->tof_ref_valid = false;
+							tof = true;
+						}
+					} else {
+						af->tof_changed = 0;
+					}
+				}
+			} else {
+				af->tof_changed = 0;
+			}
+		}
+		if (tof) {
+			af->unlike = 12;
+		} else if (locked || (af->sharpness > 0 && sharpness > af->sharpness * 0.6f && level > af->level * 0.7f &&
 		    level < af->level * 1.4f)) {
 			af->unlike = 0;
 			return;
 		}
-		if (af->sharpness > 0 && ++af->unlike < 30) {
+		if (af->sharpness > 0 && ++af->unlike < 12) {
 			return;
 		}
 		af->state = AF_STEADY;
@@ -1931,6 +2981,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		af->last_sharpness = sharpness;
 		af->last_level = level;
 		return;
+	}
 	case AF_STEADY:
 		if (fabsf(sharpness - af->last_sharpness) < 0.15f * af->last_sharpness && fabsf(level - af->last_level) < 0.1f * af->last_level) {
 			af->steady++;
@@ -1939,11 +2990,31 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		}
 		af->last_sharpness = sharpness;
 		af->last_level = level;
-		if (af->steady < 10 && !af->now) {
+		/*
+		 * (2026-12-30) The first search after a lens switch starts at once; later automatic ones
+		 * wait for four still frames (the old ten held every scene-change focus back another third
+		 * of a second).  A tap (now) never waits here.
+		 */
+		if (af->steady < (af->steps == 0 ? 0u : 4u) && !af->now) {
 			return;
 		}
 		af->now = false;
 		af->fine_final = false;
+		say("focus: schedule wait=%d fine=%d final=%d tof=%d tof_force=%u", af->wait_override, !af->skip_fine,
+		    !af->skip_final, !af->skip_tof, af->tof_override_mm);
+		say("focus: sensor %u HyperOS AF: max_step %u coarse %u fine %u x %u (radius %u) final %u (radius %u) ratio %u%% gap %u",
+		    f->sensor, tune->max_step, af_coarse_step(tune, af->at), af_fine_step(tune, af->at), tune->fine_steps,
+		    af_fine_radius(tune, af->at), af_final_step(tune, af->at), af_final_radius(tune, af->at),
+		    tune->fine_ratio_pct, tune->refine_gap);
+		/*
+		 * (2026-12-30) No extra settle frames on the tele photo's moves.  Its kernel move polls the
+		 * actuator's 0x6024 status until ready before the next frame (camera_sm8850.c, tele_lens_move);
+		 * a full settle-0 focus sweep here matched the settle-4 curve (correlation 0.97, median
+		 * difference 1.4 %).  The old 1-2 frame waits just made the search take 2-3 times as long.
+		 */
+		if (tele) {
+			af->settle = 0;
+		}
 		if (af->sweep) {
 			af->sweep = false;
 			af->state = AF_SWEEP;
@@ -1951,20 +3022,97 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			af->worse = 0;
 			af->steps = 0;
 			af->way = af->at - AF_NEAR < AF_FAR - af->at ? 1 : -1;
+			say("focus: start sweep from %u (sensor %u)", af->at, f->sensor);
 			af_go(device, af, af->way > 0 ? AF_NEAR : AF_FAR);     /* (walked there a step at a time) */
 			return;
+		}
+		if (!af->skip_tof && f->sensor != SENSOR_FRONT) {
+			uint32_t tof_mm = 0;
+			unsigned tof_rs = 0xff, tof_seq = 0;
+			int tof_pos = tof_position(f->sensor, &tof_mm, &tof_rs, &tof_seq, af->tof_override_mm,
+			    tune->tof_min_mm);
+
+			if (tof_pos >= 0) {
+				int delta = tof_pos - (int)af->at;
+
+				if (delta > TOF_POS_DEADBAND || delta < -TOF_POS_DEADBAND) {
+					say("focus: ToF %u mm (range status %u, seq %u) -> position %d from %u",
+					    tof_mm, tof_rs, tof_seq, tof_pos, af->at);
+					af->state = AF_TOF_MOVE;
+					af->best = af->start = (uint32_t)tof_pos;
+					af->best_sharpness = -1;
+					af->fine_final = false;
+					af->turned = false;
+					af->worse = 0;
+					af->steps = 0;
+					af->way = delta > 0 ? 1 : -1;
+					af_go(device, af, (uint32_t)tof_pos);
+					return;
+				}
+				if (!af->tof_full) {
+					const unsigned local = af_fine_radius(tune, af->at);
+
+					say("focus: ToF %u mm -> position %d, current %u (within %d); local fine refine +/-%u",
+					    tof_mm, tof_pos, af->at, TOF_POS_DEADBAND, local);
+					af->state = AF_FINE_SEARCH;
+					af->best = af->start = af->at;
+					af->best_sharpness = sharpness;
+					af->fine_final = false;
+					af->fine_to = af->at + local > AF_FAR ? AF_FAR : af->at + local;
+					af_go(device, af, af->at > local + AF_NEAR ? af->at - local : AF_NEAR);
+					return;
+				}
+				say("focus: ToF %u mm -> position %d, current %u (within %d); full image AF refine (tof_full)",
+				    tof_mm, tof_pos, af->at, TOF_POS_DEADBAND);
+			} else if (tof_mm != 0) {
+				say("focus: ToF %u mm (range status %u) not used; climb as before", tof_mm, tof_rs);
+			} else {
+				say("focus: no valid ToF range; climb as before");
+			}
 		}
 		af->state = AF_CLIMB;
 		af->best = af->start = af->at;
 		af->best_sharpness = sharpness;
-		af->way = af->at + AF_STEP > AF_FAR ? -1 : 1;
+		af->way = af->at + af->coarse > AF_FAR ? -1 : 1;
 		af->turned = false;
 		af->worse = 0;
 		af->steps = 0;
-		af_go(device, af, (uint32_t)((int)af->at + af->way * AF_STEP));
+		say("focus: start climb from %u (sensor %u, step %u)", af->at, f->sensor, af->coarse);
+		af_go(device, af, (uint32_t)((int)af->at + af->way * (int)af->coarse));
+		return;
+	case AF_TOF_MOVE:
+		/*
+		 * The ToF position is reached.  The distance is a strong prior for the GN8, so the image
+		 * only refines locally: this lens's HyperOS fine radius around the prediction, in its
+		 * fine steps, then the final pass over refine_center_range_gap.  The full coarse climb
+		 * let noise on a flat wall carry a 1 m lens from 222 to 310; tof_full=1 restores that
+		 * climb for A/B, or when the subject may not fill the ToF FOV.
+		 */
+		if (af->tof_full) {
+			af->state = AF_CLIMB;
+			af->best = af->start = af->at;
+			af->best_sharpness = sharpness;
+			af->way = af->at + af->coarse > AF_FAR ? -1 : 1;
+			af->turned = false;
+			af->worse = 0;
+			say("focus: ToF position %u reached; full image AF refine", af->at);
+			af_go(device, af, (uint32_t)((int)af->at + af->way * (int)af->coarse));
+			return;
+		}
+		{
+			const unsigned local = af_fine_radius(tune, af->at);
+
+			af->state = AF_FINE_SEARCH;
+			af->best = af->start = af->at;
+			af->best_sharpness = sharpness;
+			af->fine_final = false;
+			af->fine_to = af->at + local > AF_FAR ? AF_FAR : af->at + local;
+			say("focus: ToF position %u reached; local image AF refine +/-%u", af->at, local);
+			af_go(device, af, af->at > local + AF_NEAR ? af->at - local : AF_NEAR);
+		}
 		return;
 	case AF_CLIMB: {
-		int next = (int)af->at + af->way * AF_STEP;
+		int next = (int)af->at + af->way * (int)af->coarse;
 		bool end = next < AF_NEAR || next > AF_FAR;
 
 		if (sharpness > af->best_sharpness * 1.02f) {
@@ -1978,7 +3126,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			af_go(device, af, (uint32_t)next);
 			return;
 		}
-		next = (int)af->best - af->way * AF_STEP;
+		next = (int)af->best - af->way * (int)af->coarse;
 		if (!af->turned && af->best == af->start && next >= AF_NEAR && next <= AF_FAR) {
 			/* not sharper that way at all: the other way, from where it started */
 			af->turned = true;
@@ -1987,9 +3135,20 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			af_go(device, af, (uint32_t)next);
 			return;
 		}
-		af->state = AF_FINE_SEARCH;
-		af->fine_to = af->best + fine_radius > AF_FAR ? AF_FAR : af->best + fine_radius;
-		af_go(device, af, af->best > fine_radius + AF_NEAR ? af->best - fine_radius : AF_NEAR);
+		if (af->skip_fine) {
+			af->state = AF_SETTLE;
+			say("focus: schedule stops after the climb (best %u %.4f)", af->best, af->best_sharpness);
+			af_go(device, af, af->best);
+			return;
+		}
+		{
+			const unsigned fine_radius = af_fine_radius(tune, af->best);
+
+			af->state = AF_FINE_SEARCH;
+			af->best_sharpness = -1;       /* (select afresh among the fine measurements) */
+			af->fine_to = af->best + fine_radius > AF_FAR ? AF_FAR : af->best + fine_radius;
+			af_go(device, af, af->best > fine_radius + AF_NEAR ? af->best - fine_radius : AF_NEAR);
+		}
 		return;
 	}
 	case AF_SWEEP:
@@ -2007,16 +3166,23 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		} else if (sharpness < af->best_sharpness * 0.85f) {
 			af->worse++;
 		}
-		if ((af->worse < 2 || tele) && (int)af->at + af->way * AF_STEP >= AF_NEAR &&
-		    (int)af->at + af->way * AF_STEP <= AF_FAR) {
-			af_go(device, af, (uint32_t)((int)af->at + af->way * AF_STEP));
+		if (af->worse < 2 && (int)af->at + af->way * (int)af->coarse >= AF_NEAR &&
+		    (int)af->at + af->way * (int)af->coarse <= AF_FAR) {
+			af_go(device, af, (uint32_t)((int)af->at + af->way * (int)af->coarse));
 			return;
 		}
-		af->state = AF_FINE_SEARCH;
-		af->fine_to = af->best + fine_radius > AF_FAR ? AF_FAR : af->best + fine_radius;
-		af_go(device, af, af->best > fine_radius + AF_NEAR ? af->best - fine_radius : AF_NEAR);
+		{
+			const unsigned fine_radius = af_fine_radius(tune, af->best);
+
+			af->state = AF_FINE_SEARCH;
+			af->best_sharpness = -1;
+			af->fine_to = af->best + fine_radius > AF_FAR ? AF_FAR : af->best + fine_radius;
+			af_go(device, af, af->best > fine_radius + AF_NEAR ? af->best - fine_radius : AF_NEAR);
+		}
 		return;
-	case AF_FINE_SEARCH:
+	case AF_FINE_SEARCH: {
+		const unsigned fine = af->fine_final ? af_final_step(tune, af->at) : af_fine_step(tune, af->at);
+
 		if (tele) {
 			say("focus: fine: %u %.4f (+%lld ms after move, exp %llu ms)", af->at, sharpness,
 			    (long long)ms_between(af->moved_at, f->time),
@@ -2030,22 +3196,49 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			af_go(device, af, af->at + fine);
 			return;
 		}
-		if (tele && !af->fine_final) {
-			/* (the step-8 grid can be up to 4 positions off the peak: finish with step 2) */
-			af->fine_final = true;
-			af->fine_to = af->best + 4 > AF_FAR ? AF_FAR : af->best + 4;
-			say("focus: fine: coarse best %u %.4f; final pass +-4 step 2", af->best, af->best_sharpness);
-			af_go(device, af, af->best > 4 + AF_NEAR ? af->best - 4 : AF_NEAR);
+		if (!af->fine_final) {
+			if (af->skip_final) {
+				af->state = AF_SETTLE;
+				say("focus: schedule stops after the fine scan (best %u %.4f)", af->best, af->best_sharpness);
+				af_go(device, af, af->best);
+				return;
+			}
+			/*
+			 * (2027-01-01) Every module finishes with a finer pass around the best:
+			 * number_of_fine_search_step steps of the small table's step times
+			 * fine_search_step_ratio each side, capped by refine_center_range_gap and
+			 * at least one actuator DAC count.
+			 */
+			{
+				const unsigned final_radius = af_final_radius(tune, af->best);
+
+				af->fine_final = true;
+				af->fine_to = af->best + final_radius > AF_FAR ? AF_FAR : af->best + final_radius;
+				say("focus: fine: coarse best %u %.4f; final pass +-%u step %u", af->best, af->best_sharpness,
+				    final_radius, af_final_step(tune, af->best));
+				af_go(device, af, af->best > final_radius + AF_NEAR ? af->best - final_radius : AF_NEAR);
+			}
 			return;
 		}
 		af->state = AF_SETTLE;
 		af_go(device, af, af->best);
 		return;
+	}
 	case AF_SETTLE:
+	{
+		uint32_t tmm;
+
 		af->state = AF_WATCH;
 		af->sharpness = sharpness;
 		af->level = level;
 		af->unlike = 0;
+		af->tof_changed = 0;
+		af->tof_sensor = f->sensor;
+		af->tof_ref_valid = false;
+		if (!af->skip_tof && f->sensor != SENSOR_FRONT && tof_range_now(af, tune->tof_min_mm, &tmm)) {
+			af->tof_ref_mm = tmm;
+			af->tof_ref_valid = true;
+		}
 		if (tele) {
 			say("focus: the lens at %u after %u moves (sharpness %.3f, +%lld ms after move, exp %llu ms)",
 			    af->at, af->steps, sharpness, (long long)ms_between(af->moved_at, f->time),
@@ -2055,14 +3248,143 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		}
 		return;
 	}
+	}
 }
 
 /*
  * The sensor's colour tuning, when the image has one: camera-<name>.isp, made by components/camera/tools/
- * camtuning.py (V3) or camtuning_v6.py (this phone's Parameter Parser V6.0.7 files). The two OV50M sensors have
- * the same chip name, so front and ultra are told apart by the kernel's sensor number. The persistent
- * directory is read first: the tuning files are a few hundred KB and do not belong in the boot image.
+ * camtuning.py (V3) or camtuning_v6.py (this phone's Parameter Parser V6.0.7 files), from the HyperOS tuned
+ * blobs the build pulls off the phone. The two OV50M sensors have the same chip name, so front and ultra are
+ * told apart by the kernel's sensor number. A tuning file hot-deployed in the persistent directory is read
+ * first; the build's generated copy is the /hakios/fw fallback.
  */
+static int
+hex_value(char c)
+{
+	if (c >= '0' && c <= '9') {
+		return c - '0';
+	}
+	if (c >= 'a' && c <= 'f') {
+		return c - 'a' + 10;
+	}
+	if (c >= 'A' && c <= 'F') {
+		return c - 'A' + 10;
+	}
+	return -1;
+}
+
+/*
+ * (2027-01-01) The lens's own shading, out of its EEPROM (drivers/board/camera_sm8850.c: hw.sensors.lsc_cal, the
+ * streaming lens and its 1772-byte block as hex).  The kernel read the block before this sensor's stream began,
+ * so its first frame has it; a changed sensor number or an unreadable block leaves the tuning's shading.
+ */
+static void
+load_unit_lsc(struct isp *isp, const struct hakios_camera_frame *f)
+{
+	uint8_t block[1772];
+	char text[4096], *end;
+	size_t len = sizeof(text) - 1;
+	unsigned long sensor;
+	int error;
+
+	isp_set_unit_lsc(isp, NULL, 0);
+	error = sysctlbyname("hw.sensors.lsc_cal", text, &len, NULL, 0);
+	if (error != 0) {
+		say("the %s's lens shading: hw.sensors.lsc_cal read failed: %s", f->chip, strerror(error));
+		return;
+	}
+	if (len >= sizeof(text)) {
+		len = sizeof(text) - 1;
+	}
+	text[len] = '\0';
+	sensor = strtoul(text, &end, 10);
+	if (end == text || *end != ' ') {
+		say("the %s's lens shading: hw.sensors.lsc_cal malformed: %.60s", f->chip, text);
+		return;
+	}
+	if (sensor != f->sensor) {
+		say("the %s's lens shading: hw.sensors.lsc_cal is for sensor %lu, the frame's is %u", f->chip, sensor,
+		    f->sensor);
+		return;
+	}
+	{
+		const char *h = end + 1;
+		size_t n = strcspn(h, "\r\n");
+
+		if (n < 2 * sizeof(block)) {
+			say("the %s's lens shading: hw.sensors.lsc_cal has %zu hex digits, expected %zu", f->chip, n,
+			    2 * sizeof(block));
+			return;
+		}
+		for (size_t i = 0; i < sizeof(block); i++) {
+			int hi = hex_value(h[2 * i]), lo = hex_value(h[2 * i + 1]);
+
+			if (hi < 0 || lo < 0) {
+				say("the %s's lens shading: hw.sensors.lsc_cal has a non-hex byte at %zu", f->chip, i);
+				return;
+			}
+			block[i] = (uint8_t)(hi << 4 | lo);
+		}
+	}
+	isp_set_unit_lsc(isp, block, sizeof(block));
+	if (isp->unit_lsc_ok) {
+		const int at = 4 * ((LSC_H / 2) * LSC_W + LSC_W / 2);
+
+		say("the %s's lens shading from its EEPROM: 884 values; R gain centre %.2f, corner %.2f; B centre %.2f, corner %.2f",
+		    f->chip, 1023.0f / isp->unit_lsc[at], 1023.0f / isp->unit_lsc[0], 1023.0f / isp->unit_lsc[at + 3],
+		    1023.0f / isp->unit_lsc[3]);
+	} else {
+		say("the %s's lens shading: its EEPROM block was not valid; the tuning's shading stays", f->chip);
+	}
+}
+
+/*
+ * (2027-01-01) The module's WBInfo calibration, out of its EEPROM (drivers/board/camera_sm8850.c:
+ * hw.sensors.wb_cal, the streaming lens, three Q10 values and their Q scale).  HyperOS reads the same block
+ * with the module's wbInfoOffset (0x4b) and wbqValue (0x400) and divides each value by wbqValue.  Its AWB also
+ * compares this against the tuning project's golden-module WB data, so keep these as the module's calibration
+ * rather than treating the three values as a complete white-balance gain from the EEPROM alone.
+ */
+static void
+load_unit_wb(struct isp *isp, const struct hakios_camera_frame *f)
+{
+	char text[128];
+	size_t len = sizeof(text) - 1;
+	unsigned long sensor, r, g, b, q;
+	int error;
+
+	isp_set_unit_wb(isp, 0, 0, 0, 0);
+	error = sysctlbyname("hw.sensors.wb_cal", text, &len, NULL, 0);
+	if (error != 0) {
+		say("the %s's WBInfo: hw.sensors.wb_cal read failed: %s", f->chip, strerror(error));
+		return;
+	}
+	if (len >= sizeof(text)) {
+		len = sizeof(text) - 1;
+	}
+	text[len] = '\0';
+	if (sscanf(text, "%lu %lu %lu %lu %lu", &sensor, &r, &g, &b, &q) != 5) {
+		say("the %s's WBInfo: hw.sensors.wb_cal malformed: %.80s", f->chip, text);
+		return;
+	}
+	if (sensor != f->sensor) {
+		say("the %s's WBInfo: hw.sensors.wb_cal is for sensor %lu, the frame's is %u", f->chip, sensor,
+		    f->sensor);
+		return;
+	}
+	if (r == 0 || g == 0 || b == 0 || q == 0 || r > 65535 || g > 65535 || b > 65535 || q > 65535) {
+		say("the %s's WBInfo: hw.sensors.wb_cal is out of range: %lu %lu %lu %lu", f->chip, r, g, b, q);
+		return;
+	}
+	isp_set_unit_wb(isp, (uint16_t)r, (uint16_t)g, (uint16_t)b, (uint16_t)q);
+	if (isp->unit_wb_ok) {
+		say("the %s's WBInfo from its EEPROM: R %lu G %lu B %lu Q %lu (R/G %.4f, B/G %.4f)", f->chip, r, g, b,
+		    q, (double)r / (double)g, (double)b / (double)g);
+	} else {
+		say("the %s's WBInfo: hw.sensors.wb_cal was not usable", f->chip);
+	}
+}
+
 static void
 load_tuning(struct isp *isp, const struct hakios_camera_frame *f)
 {
@@ -2095,6 +3417,8 @@ load_tuning(struct isp *isp, const struct hakios_camera_frame *f)
 		isp_set_ccm(isp, (const float[9]){ 1.70f, -0.55f, -0.15f, -0.25f, 1.55f, -0.30f, 0.00f, -0.60f, 1.60f });
 		isp->lsc.on = false;
 	}
+	load_unit_lsc(isp, f);
+	load_unit_wb(isp, f);
 }
 
 /* a frame's header as the one its buffer was sized by: whatever the buffer's size and the ISP's reading follow from */
@@ -2168,6 +3492,127 @@ reopen_after_fault(struct stream *s, int *device, unsigned *reopens)
 	return true;
 }
 
+
+/*
+ * A lens switch stops the old sensor and waits 0.7-1.6 s for the new sensor to start.  Keep the
+ * cached last live frame and render it in this worker thread with a gentle zoom while polling the
+ * kernel non-blocking.  The first four frames of the new sensor are processed for AE/AWB but not
+ * delivered; the zoom then eases from its current factor back to 1.0 on live frames.
+ */
+struct zoom_transition {
+	bool active;
+	uint8_t *data;
+	struct isp isp;
+	CFDictionaryRef metadata;
+	uint64_t started, sequence;
+	unsigned frames;
+};
+
+static float
+zoom_transition_factor(uint64_t elapsed_ms)
+{
+	return 1.0f + 0.10f * (1.0f - expf(-(float)elapsed_ms / 450.0f));
+}
+
+static bool
+zoom_transition_render(struct stream *s, struct zoom_transition *tr)
+{
+	/*
+	 * deliver()'s GPU path reads the frame from the address of its header: header and pixels must
+	 * be one block.  The cached frame is that block, so write the new time and sequence into its
+	 * header in place and hand deliver() the block's own pointer, never a copy on the stack.
+	 */
+	struct hakios_camera_frame *f;
+	struct isp isp;
+	const uint8_t *raw;
+	uint64_t now;
+	bool gave = false;
+
+	if (!tr->active || tr->data == NULL) {
+		return false;
+	}
+	f = (struct hakios_camera_frame *)tr->data;
+	now = mach_absolute_time();
+	f->time = now;
+	f->sequence = tr->sequence++;
+	raw = tr->data + f->header_bytes;
+	isp = tr->isp;
+	isp.zoom *= zoom_transition_factor(ms_since(tr->started));
+	pthread_mutex_lock(&s->lock);
+	if (s->graph_running) {
+		for (int i = 0; i < OUTPUTS; i++) {
+			struct output *out = &s->out[i];
+
+			if (out->handler == NULL || out->config == NULL || !(out->enabled || i == 0) ||
+			    strcmp(out->name, "StillImage") == 0) {
+				continue;
+			}
+			if (deliver(s, out, &isp, f, raw, tr->metadata)) {
+				gave = true;
+			}
+		}
+	}
+	pthread_mutex_unlock(&s->lock);
+	if (gave) {
+		if (tr->frames == 0) {
+			say("zoom transition: first cached frame delivered");
+		}
+		tr->frames++;
+	}
+	return gave;
+}
+
+static bool
+zoom_transition_begin(struct stream *s, struct zoom_transition *tr, const struct isp *isp,
+    const struct hakios_camera_frame *f, const uint8_t *buffer, size_t bytes, uint32_t target)
+{
+	if (tr->active || buffer == NULL || bytes < sizeof(*f) || f->header_bytes > bytes) {
+		return false;
+	}
+	tr->data = malloc(bytes);
+	if (tr->data == NULL) {
+		say("zoom transition: no memory for the cached frame; switching without the animation");
+		return false;
+	}
+	memcpy(tr->data, buffer, bytes);
+	tr->isp = *isp;
+	tr->started = mach_absolute_time();
+	tr->sequence = f->sequence + 1;
+	tr->frames = 0;
+	tr->metadata = NULL;
+	pthread_mutex_lock(&s->metadata_lock);
+	if (s->metadata != NULL) {
+		tr->metadata = (CFDictionaryRef)CFRetain(s->metadata);
+	}
+	pthread_mutex_unlock(&s->metadata_lock);
+	tr->active = true;
+	say("zoom transition: cached frame from sensor %u for sensor %u, zoom %.2f", f->sensor, target, isp->zoom);
+	return true;
+}
+
+static float
+zoom_transition_end(struct zoom_transition *tr)
+{
+	uint64_t elapsed;
+	float factor;
+
+	if (!tr->active) {
+		return 1.0f;
+	}
+	elapsed = ms_since(tr->started);
+	factor = zoom_transition_factor(elapsed);
+	say("zoom transition: %u frames over %llu ms, returning to live at zoom factor %.3f", tr->frames,
+	    (unsigned long long)elapsed, factor);
+	free(tr->data);
+	tr->data = NULL;
+	if (tr->metadata != NULL) {
+		CFRelease(tr->metadata);
+		tr->metadata = NULL;
+	}
+	tr->active = false;
+	return factor;
+}
+
 static void *
 worker(void *context)
 {
@@ -2184,10 +3629,28 @@ worker(void *context)
 	unsigned reopens = 0;   /* (12-03) the device closed and opened again after a fault of the kernel's (see reopen_after_fault) */
 	float lux = -1, cct = -1;
 	uint64_t taken = 0, work = 0, work_frames = 0;
-	struct af af = { 0 };
+	uint64_t last_frame_time = 0, frame_interval_sum = 0;
+	unsigned frame_interval_count = 0;
+	uint64_t head_read_ticks = 0, data_read_ticks = 0;
+	unsigned head_read_count = 0, data_read_count = 0;
+	double last_ae_ns = 0.0;
+	unsigned sensor_frames = 0;
+	struct zoom_transition transition = { 0 };
+	uint32_t zoom_switch_target = 0, zoom_warmup_left = 0;
+	float zoom_settle_from = 1.0f;
+	uint64_t zoom_settle_at = 0;
+	int dev_flags = -1;
+	struct af af = { .wait_override = 0 };
+	struct focus_cmdid_echo cmd_echo = { 0 };
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
 
 	pthread_setname_np("hakios-camera");
+	/*
+	 * The frame read is a 12 MB copy on this CPU, and the HAL's per-frame work runs on this thread.
+	 * At the default QoS it took 29-30 ms a frame on the wide sensor's 60 fps mode (33-34 fps out);
+	 * keep the camera worker at the UI's QoS so it runs on the performance cores.
+	 */
+	(void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 	if (device < 0) {
 		if (errno == EIO) {
 			__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
@@ -2197,7 +3660,14 @@ worker(void *context)
 		__atomic_store_n(&s->worker_done, true, __ATOMIC_RELEASE);
 		return NULL;
 	}
+	dev_flags = fcntl(device, F_GETFL, 0);
+	s->video_recording = false;
+	if (s->awb_locked_by_video) {
+		s->awb_locked = false;
+		s->awb_locked_by_video = false;
+	}
 	isp_init(&isp);
+	af_read_tune(&af);
 #ifdef HAKIOS_IOS27
 	/*
 	 * (2026-12-01) The camera this stream is, told before the first frame: the kernel otherwise starts its LAST sensor
@@ -2221,11 +3691,11 @@ worker(void *context)
 	}
 #endif
 #ifdef HAKIOS_IOS27
-	uint64_t first_frame = 0;       /* (mach time) of this run's first frame */
 
 #endif
 	while (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) && failures < 5) {
 		ssize_t n;
+		bool hold_live = false;
 
 #ifdef HAKIOS_IOS27
 		/* (12-03) another back sensor asked for and no frame of it in 5 s: given up, the wide again (see alt_failed) */
@@ -2241,9 +3711,22 @@ worker(void *context)
 			(void)write(device, &sw, sizeof(sw));
 		}
 #endif
+		if (transition.active && ms_since(transition.started) >= 2500) {
+			(void)zoom_transition_end(&transition);
+			if (dev_flags >= 0) {
+				(void)fcntl(device, F_SETFL, dev_flags);
+			}
+			say("zoom transition: sensor %u did not arrive in 2.5 s; live frames continue", zoom_switch_target);
+			zoom_switch_target = 0;
+			zoom_warmup_left = 0;
+		}
 
 		if (buffer == NULL) {
+			uint64_t read_began = mach_absolute_time();
+
 			n = read(device, &head, sizeof(head));
+			head_read_ticks += mach_absolute_time() - read_began;
+			head_read_count++;
 			if (n != (ssize_t)sizeof(head)) {
 				failures += n < 0 && errno == EAGAIN ? 0 : 1;
 				if (n < 0 && errno == EIO) {
@@ -2301,7 +3784,13 @@ worker(void *context)
 			    "RAW10", s->camera->name);
 			continue;
 		}
-		n = read(device, buffer, bytes);
+		{
+			uint64_t read_began = mach_absolute_time();
+
+			n = read(device, buffer, bytes);
+			data_read_ticks += mach_absolute_time() - read_began;
+			data_read_count++;
+		}
 
 		const struct hakios_camera_frame *f = (const void *)buffer;
 
@@ -2318,6 +3807,11 @@ worker(void *context)
 			continue;
 		}
 		if (n != (ssize_t)bytes) {
+			if (n < 0 && errno == EAGAIN && transition.active) {
+				(void)zoom_transition_render(s, &transition);
+				usleep(16000);
+				continue;
+			}
 			if (n < 0 && errno == EIO && reopen_after_fault(s, &device, &reopens)) {
 				frame_free(buffer);
 				buffer = NULL;
@@ -2335,6 +3829,33 @@ worker(void *context)
 			continue;
 		}
 		failures = 0;
+		if (zoom_switch_target != 0) {
+			if (f->sensor != zoom_switch_target) {
+				/* old sensor still finishing: keep the cached picture zooming while it is drained */
+				(void)zoom_transition_render(s, &transition);
+				usleep(16000);
+				continue;
+			}
+			if (zoom_warmup_left > 0) {
+				/* warm-up frames from the new sensor: AE/AWB learn from them, but they are not shown */
+				zoom_warmup_left--;
+				hold_live = true;
+				if (zoom_warmup_left == 0) {
+					say("zoom switch: sensor %u warm-up done, its next frame is live", f->sensor);
+				}
+			} else {
+				float factor = zoom_transition_end(&transition);
+
+				if (dev_flags >= 0) {
+					(void)fcntl(device, F_SETFL, dev_flags);
+				}
+				if (factor > 1.001f) {
+					zoom_settle_from = factor;
+					zoom_settle_at = mach_absolute_time();
+				}
+				zoom_switch_target = 0;
+			}
+		}
 
 #ifdef HAKIOS_IOS27
 		/*
@@ -2346,15 +3867,26 @@ worker(void *context)
 			uint32_t want = alt_for_zoom(s->alt, s->zoom);
 
 			/*
-			 * (2026-12-26) Not to the ultra wide in the first second of frames: the app starts at ZoomFactor 1 and sets its
-			 * own (2, the wide) only around the first frame. The ultra wide was started for nothing, then the wide again:
-			 * three sensor starts, ~7 s to a preview.
+			 * (2026-12-30) Camera.app asks for ZoomFactor 1.0 (the ultra wide) at the open and for 2.0 (the wide
+			 * it actually starts on) once the first picture arrives.  Switching on the first started the ultra
+			 * wide and then the wide again: two extra sensor starts, ~2 s.  The gap between those two requests
+			 * was 23 ms on one open and 321 ms on another after the faster sensor start, so the first request
+			 * gets 1000 ms to be superseded; once that startup request is settled, real 0.5x taps only wait
+			 * 150 ms.  The app's own ZoomFactor is left alone, so its zoom label stays in step with the lens.
 			 */
-			if (first_frame == 0) {
-				first_frame = mach_absolute_time();
-			}
-			if (want == SENSOR_ULTRA && s->alt == 0 && ms_since(first_frame) < 1000) {
-				want = 0;
+			if (want == SENSOR_ULTRA && s->alt == 0) {
+				unsigned wait = s->alt_ultra_settled ? 150 : 1000;
+
+				if (s->alt_ultra_since == 0) {
+					s->alt_ultra_since = mach_absolute_time();
+				}
+				if (ms_since(s->alt_ultra_since) < wait) {
+					want = 0;
+				} else {
+					s->alt_ultra_settled = true;
+				}
+			} else {
+				s->alt_ultra_since = 0;
 			}
 			if (s->alt != 0 && f->sensor == s->alt && s->alt_asked != 0) {
 				say("the %s's first frame, %llu ms after it was asked for", alt_name(s->alt),
@@ -2370,6 +3902,10 @@ worker(void *context)
 				stale = 0;
 				say("zoom %.2fx: to the %s (kernel sensor %u)", s->zoom, alt_name(want), sw.a);
 				(void)write(device, &sw, sizeof(sw));
+				if (sw.a != f->sensor) {
+					zoom_switch_target = sw.a;
+					zoom_warmup_left = 4;
+				}
 			}
 		}
 #endif
@@ -2382,25 +3918,75 @@ worker(void *context)
 		/* (ispcam1) an NV12 frame is the kernel ISP's finished picture: no measuring, white balance or exposure of ours */
 		const bool nv12 = frame_is_nv12(f);
 
+		if (f->sensor != tuned_for) {
+			uint32_t previous_sensor = tuned_for;
+
+			tuned_for = f->sensor;
+			load_tuning(&isp, f);
+			/*
+			 * (12-03: another sensor -- the ultra wide and back -- its lens where the kernel puts it, the search anew)
+			 * AWB and AE state are per sensor too: carrying the last lens's gains, reference light, digital gain or
+			 * AE wait count across a switch gave the new lens the old lens's colour and exposure for the first second.
+			 * The equivalent exposure is still handed to the new lens as the seed of its first AE command so its
+			 * dark-scene kernel defaults do not flash; the adaptive AE starts afresh from there.
+			 */
+			isp.wb[0] = isp.wb[1] = isp.wb[2] = 1;
+			isp.wb_started = false;
+			isp.wb_sequence = 0;
+			isp.wb_to[0] = isp.wb_to[1] = 0;
+			isp.wb_neutral = 0;
+			if (s->awb_locked) {
+				s->awb_locked = false;
+				say("awb: unlocked for a sensor change");
+			}
+			s->awb_locked_by_video = false;
+			isp.wb_locked = false;
+			isp.digital = 1;
+			isp.asked = false;
+			isp.asked_wait = 0;
+			isp.ae_frames = 0;
+			lux = -1;
+			cct = -1;
+			memset(&af, 0, sizeof(af));
+			af.wait_override = 0;
+			af_read_tune(&af);
+			last_frame_time = 0;
+			frame_interval_sum = 0;
+			frame_interval_count = 0;
+			isp.ae_handoff_ns = last_ae_ns * ae_sensor_sensitivity(f->sensor) /
+			    ae_sensor_sensitivity(previous_sensor);
+			if (last_ae_ns > 0.0) {
+				say("ae: lens handoff %.2f ms from sensor %u to %u, equivalent %.2f ms",
+				    last_ae_ns / 1e6, previous_sensor, f->sensor, isp.ae_handoff_ns / 1e6);
+			}
+			last_ae_ns = 0.0;
+			sensor_frames = 0;
+		}
+		/*
+		 * The tuning is loaded before measuring now.  Otherwise the first frame's AWB used the
+		 * fallback tint/colour temperature (2.22 / 2.11 here, 5643 K) and only later walked to
+		 * the tuning's reference line (1.91 / 2.22, 4233 K), a visible colour shift while opening.
+		 * Enable LSC before the cell statistics too so the first AWB sees the same corners as the
+		 * rendered frame.  The CCT is refined immediately after AWB and the final CCM applied below.
+		 */
+		lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
+		if (!nv12 && isp.tuning != NULL) {
+			isp_tune(&isp, lux, cct < 0 ? 5000.0f : cct);
+		}
+		isp.wb_locked = s->awb_locked;
 		if (nv12) {
 			nv12_measure(f, raw, &st);
-			nv12_awb(f, raw);
+			if (!s->awb_locked) {
+				nv12_awb(f, raw);
+			}
 		} else {
 			isp_measure(&isp, f, raw, &st);
 			isp_awb(&isp, f, &st);
-		}
-		if (f->sensor != tuned_for) {
-			tuned_for = f->sensor;
-			load_tuning(&isp, f);
-			/* (12-03: another sensor -- the ultra wide and back -- its lens where the kernel puts it, the search anew) */
-			memset(&af, 0, sizeof(af));
-			af.settle = f->sensor == SENSOR_TELE ? 2 : 0;
 		}
 		/*
 		 * Slowly, a second or so: the colour temperature is guessed from the white balance, the tuning it
 		 * picks changes what the white balance sees, and the colour matrix makes every swing of it plain.
 		 */
-		lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
 		cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
 		isp_tune(&isp, lux, cct);
 		isp.asked_zoom = s->zoom;
@@ -2410,22 +3996,108 @@ worker(void *context)
 #else
 		isp.zoom = s->camera->front ? s->zoom : fmaxf(1.0f, s->zoom / BACK_BASE_ZOOM);
 #endif
+		if (zoom_settle_from > 1.001f) {
+			uint64_t elapsed = ms_since(zoom_settle_at);
+
+			if (elapsed >= 220) {
+				zoom_settle_from = 1.0f;
+			} else {
+				float t = (float)elapsed / 220.0f, ease = t * t * (3.0f - 2.0f * t);
+
+				isp.zoom *= zoom_settle_from + (1.0f - zoom_settle_from) * ease;
+			}
+		}
 		isp.turned = f->upside_down;
+		isp.exposure_bias = s->exposure_bias;
+		isp.ae_locked = s->ae_locked;
+		isp.ae_max_gain = s->ae_max_gain;
+		/*
+		 * (2027-01-01) HyperOS's telephoto AEC arrangement (mode 1, the base photo mode) allows a
+		 * total exposure gain of 360x; the sensor's analog ceiling here is 16x, so the telephoto may
+		 * ask AE for up to 22.5x digital gain after that.  The other three sensors already reach
+		 * about 256x with their 62-64x analog ceiling and the existing 4x digital cap.
+		 */
+		isp.digital_max = f->sensor == SENSOR_TELE ? 22.5f : 4.0f;
+		if (f->sensor == SENSOR_TELE) {
+			static bool said_tele_digital;
+
+			if (!said_tele_digital) {
+				said_tele_digital = true;
+				say("ae: the telephoto's digital gain may reach 22.5x (16x analog x 22.5 = HyperOS's 360x)");
+			}
+		}
+		isp.chroma_nr = s->chroma_nr;
+		isp.temporal_nr = s->temporal_nr;
+		isp.meter_center = s->meter_center;
+		/*
+		 * The wide sensor runs 60 fps for the back Video-FES-60 format (index 3, 1080p/720p60).
+		 * The 4K formats need two full GPU renders a frame, which do not fit a 60 fps budget, so
+		 * they stay at 30 fps as before; only the FES format releases the kernel's 3300-line floor.
+		 */
+		isp.fps_max = s->max_fps > 0 ? (uint32_t)(s->max_fps + 0.5) : 0;
+		if (isp.fps_max > 30 && s->format_index != 3) {
+			isp.fps_max = 30;
+		}
+		isp.denoise = !nv12 && s->chroma_nr ? hyperos_denoise_strength(f) : 0.0f;
 		if (!nv12 && isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
 		}
+		if (f->line_ns > 0 && f->gain_unity > 0) {
+			last_ae_ns = (double)f->exposure_lines * f->line_ns * f->gain / f->gain_unity * isp.digital;
+		}
+		sensor_frames++;
+		if (sensor_frames <= 6) {
+			say("ae: sensor %u frame %u: exposure %.2f ms, gain %.2fx, levels %.0f %.0f %.0f", f->sensor, sensor_frames,
+			    f->exposure_lines * (double)f->line_ns / 1e6, (double)f->gain / f->gain_unity,
+			    st.mean[0], st.mean[1], st.mean[2]);
+		}
 		if (s->af_now) {
 			s->af_now = false;
-			/* (whatever it was doing: at once, from the next frame) */
+			/*
+			 * (2026-12-30) At once, from the next frame, but by the climb: a tap's full-travel sweep took 3.3 s
+			 * plus 0.7 s of fine search on the tele, where the climb around the lens's present position took
+			 * 1.6-2.1 s.  The AF window has already been updated, so the climb measures the tapped subject.
+			 */
 			af.state = AF_STEADY;
 			af.now = true;
-			af.sweep = true;
+			af.sweep = false;
+		}
+		int64_t focus_cmdid = s->focus_cmdid;
+		s->focus_cmdid = 0;
+		if (s->af_locked && s->af_lock_timeout_ms != 0 &&
+		    ms_between(s->af_locked_at, mach_absolute_time()) >= (int64_t)s->af_lock_timeout_ms) {
+			s->af_locked = false;
+			s->af_lock_timeout_ms = 0;
+			say("focus: LockTimeout expired; automatic focus resumes");
 		}
 		af_frame(device, &af, f, raw, s->af_window, s->af_locked);
 		s->frames++;
+		if (s->frames == 1) {
+			s->first_frame_at = mach_absolute_time();
+		}
+		if (!s->alt_ultra_settled && s->first_frame_at != 0 && ms_since(s->first_frame_at) >= 2000) {
+			/*
+			 * (12-31) The app's opening 1.0 -> 2.0 ZoomFactor sequence is over once the preview has
+			 * run for two seconds.  Camera.app's injection suppresses that first 1.0, so before this
+			 * the first real 0.5x tap paid the 1000 ms startup debounce even though the preview was
+			 * already up.  After this mark, a 0.5x request waits only the short sensor-switch debounce.
+			 */
+			s->alt_ultra_settled = true;
+		}
 		taken++;
+		if (last_frame_time != 0 && f->time > last_frame_time) {
+			frame_interval_sum += f->time - last_frame_time;
+			frame_interval_count++;
+		}
+		last_frame_time = f->time;
 
-		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port);
+		const bool af_searching = af.state == AF_TOF_MOVE || af.state == AF_CLIMB || af.state == AF_SWEEP ||
+		    af.state == AF_FINE_SEARCH || af.state == AF_SETTLE;
+		int af_status = f->focus == HAKIOS_CAMERA_NO_FOCUS ? -1 : (af_searching ? 2 : 4);
+		bool af_stable = af.state == AF_WATCH && af.unlike == 0;
+		focus_cmdid = focus_cmdid_echo_frame(&cmd_echo, focus_cmdid, af_searching);
+		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port, af_status, s->af_locked && af_stable, af_stable,
+		    af.at, focus_cmdid);
 
 		/*
 		 * Only once the graph has started the stream. Its PixelBufferHandler blocks hand the buffer
@@ -2442,7 +4114,12 @@ worker(void *context)
 			s->metadata = CFRetain(metadata);
 			pthread_mutex_unlock(&s->metadata_lock);
 		}
+		if (!hold_live) {
 		pthread_mutex_lock(&s->lock);
+		if (s->flash_on && s->stills_wanted == 0) {
+			flash_level_set(s, 0.0f);
+			s->flash_on = false;
+		}
 		for (int i = 0; s->graph_running && i < OUTPUTS; i++) {
 			struct output *out = &s->out[i];
 
@@ -2459,6 +4136,15 @@ worker(void *context)
 			if (still && s->stills_wanted == 0) {
 				continue;
 			}
+			if (still && s->flash_on) {
+				if (s->flash_wait > 0) {
+					s->flash_wait--;
+					continue;
+				}
+				flash_level_set(s, 0.0f);
+				s->flash_on = false;
+				say("stream: still flash off, this is the exposure");
+			}
 			/* (a photograph is given only when it went: one asked for and dropped -- no buffer free -- is asked for still) */
 			if (!deliver(s, out, &isp, f, raw, metadata)) {
 				still = false;
@@ -2469,6 +4155,7 @@ worker(void *context)
 			}
 		}
 		pthread_mutex_unlock(&s->lock);
+		}
 		if (metadata != NULL) {
 			CFRelease(metadata);
 		}
@@ -2481,19 +4168,52 @@ worker(void *context)
 			if (tb.denom == 0) {
 				mach_timebase_info(&tb);
 			}
-			say("awb: the %s's frame %llu (%llu taken): gains R %.2f B %.2f on their way to %.2f %.2f (grey world %.2f %.2f of %u %%, nearly "
-			    "grey %.2f %.2f of %u %%, weight %.2f); levels %.0f %.0f %.0f; %.0f ms of work a frame", s->camera->name, f->sequence,
-			    taken, isp.wb[0], isp.wb[2], isp.wb_to[0], isp.wb_to[1], st.grey[0] > 0 ? 1 / st.grey[0] : 0,
-			    st.grey[1] > 0 ? 1 / st.grey[1] : 0, st.cells ? (unsigned)(st.grey_cells * 100ull / st.cells) : 0,
-			    st.neutral[0] > 0 ? 1 / st.neutral[0] : 0, st.neutral[1] > 0 ? 1 / st.neutral[1] : 0,
-			    st.cells ? (unsigned)(st.neutral_cells * 100ull / st.cells) : 0, isp.wb_neutral, st.mean[0], st.mean[1], st.mean[2],
-			    (double)(work / work_frames) * tb.numer / tb.denom / 1e6);
+			{
+				uint64_t avg_ticks = frame_interval_count ? frame_interval_sum / frame_interval_count : 0;
+				double between_frame_ms = (double)avg_ticks * tb.numer / tb.denom / 1e6;
+				double sensor_fps = f->frame_lines && f->line_ns ? 1e9 / ((double)f->frame_lines * f->line_ns) : 0;
+				double head_read_ms = (double)head_read_ticks / (head_read_count ? head_read_count : 1) * tb.numer / tb.denom / 1e6;
+				double data_read_ms = (double)data_read_ticks / (data_read_count ? data_read_count : 1) * tb.numer / tb.denom / 1e6;
+
+				say("awb: the %s's frame %llu (%llu taken): gains R %.2f B %.2f%s on their way to %.2f %.2f (grey world %.2f %.2f of %u %%, nearly "
+				    "grey %.2f %.2f of %u %%, weight %.2f); levels %.0f %.0f %.0f; %.0f ms of work a frame; sensor %.1f fps (%u lines x %u ns), "
+				    "%.2f ms between frames; read %.1f ms head (%u), %.1f ms data (%u)", s->camera->name, f->sequence, taken, isp.wb[0], isp.wb[2],
+				    s->awb_locked ? " (AWB locked)" : "", isp.wb_to[0], isp.wb_to[1], st.grey[0] > 0 ? 1 / st.grey[0] : 0,
+				    st.grey[1] > 0 ? 1 / st.grey[1] : 0, st.cells ? (unsigned)(st.grey_cells * 100ull / st.cells) : 0,
+				    st.neutral[0] > 0 ? 1 / st.neutral[0] : 0, st.neutral[1] > 0 ? 1 / st.neutral[1] : 0,
+				    st.cells ? (unsigned)(st.neutral_cells * 100ull / st.cells) : 0, isp.wb_neutral, st.mean[0], st.mean[1], st.mean[2],
+				    (double)(work / work_frames) * tb.numer / tb.denom / 1e6, sensor_fps, f->frame_lines, f->line_ns, between_frame_ms,
+				    head_read_ms, head_read_count, data_read_ms, data_read_count);
+			}
 			work = work_frames = 0;
+			frame_interval_sum = 0;
+			frame_interval_count = 0;
+			head_read_ticks = data_read_ticks = 0;
+			head_read_count = data_read_count = 0;
 		}
 		if (s->frames == 1 || s->frames % 300 == 0) {
-			say("frame %llu: exposure %.1f ms, gain %.1fx, digital %.2fx, green %.0f above black; white balance R %.2f "
-			    "B %.2f, lux index %.0f, about %.0f K", f->sequence, f->exposure_lines * (double)f->line_ns / 1e6,
-			    (double)f->gain / f->gain_unity, isp.digital, st.mean[1], isp.wb[0], isp.wb[2], lux, cct);
+			say("frame %llu: exposure %.1f ms, gain %.1fx, digital %.2fx, green %.0f above black; bias %+.2f EV%s; "
+			    "white balance R %.2f B %.2f%s, lux index %.0f, about %.0f K", f->sequence,
+			    f->exposure_lines * (double)f->line_ns / 1e6, (double)f->gain / f->gain_unity, isp.digital, st.mean[1],
+			    s->exposure_bias, s->ae_locked ? " (AE locked)" : "", isp.wb[0], isp.wb[2],
+			    s->awb_locked ? " (AWB locked)" : "", lux, cct);
+		}
+		if (zoom_switch_target != 0 && !transition.active && f->sensor != zoom_switch_target) {
+			if (!s->graph_running || !zoom_transition_begin(s, &transition, &isp, f, buffer, bytes, zoom_switch_target)) {
+				zoom_switch_target = 0;
+				zoom_warmup_left = 0;
+			} else if (dev_flags >= 0) {
+				(void)fcntl(device, F_SETFL, dev_flags | O_NONBLOCK);
+			}
+		} else if (transition.active && hold_live) {
+			(void)zoom_transition_render(s, &transition);
+			usleep(16000);
+		}
+	}
+	if (transition.active) {
+		(void)zoom_transition_end(&transition);
+		if (dev_flags >= 0) {
+			(void)fcntl(device, F_SETFL, dev_flags);
 		}
 	}
 	frame_free(buffer);
@@ -2574,6 +4294,7 @@ stream_begin(CMBaseObjectRef o, bool graph)
 	__atomic_store_n(&s->running, true, __ATOMIC_RELEASE);
 	__atomic_store_n(&s->worker_done, false, __ATOMIC_RELEASE);
 	s->frames = 0;
+	s->first_frame_at = 0;
 	say("stream: frames begin (format %d)", s->format_index);
 	if (pthread_create(&s->worker, NULL, worker, o) != 0) {
 		__atomic_store_n(&s->running, false, __ATOMIC_RELEASE);
@@ -2588,6 +4309,13 @@ stream_begin(CMBaseObjectRef o, bool graph)
 static OSStatus
 stream_start(CMBaseObjectRef o)
 {
+	struct stream *s = stream_of(o);
+
+	/* (2026-12-30) each time the capture graph starts, an ultra-wide request is user intent only
+	 * after the app's opening ZoomFactor 1.0 -> 2.0 sequence has had time to finish. */
+	s->alt_ultra_since = 0;
+	s->alt_ultra_settled = false;
+	s->first_frame_at = 0;
 	return stream_begin(o, true);
 }
 
@@ -2599,6 +4327,10 @@ stream_stop_locked(CMBaseObjectRef o)
 
 	say("stream: stop (%llu frames, %llu pictures given)", (unsigned long long)s->frames,
 	    (unsigned long long)s->out[0].delivered);
+	/* (2026-12-30) the next opening gets the long first ultra-wide de-bounce again */
+	s->alt_ultra_since = 0;
+	s->alt_ultra_settled = false;
+	s->first_frame_at = 0;
 	pthread_mutex_lock(&s->lock);
 	s->graph_running = false;
 	for (int i = 0; i < OUTPUTS; i++) {
@@ -2722,6 +4454,13 @@ stream_finalize(CMBaseObjectRef o)
 	if (s->torch >= 0) {
 		close(s->torch);
 	}
+	if (s->flash >= 0) {
+		if (s->flash_on) {
+			flash_level_set(s, 0.0f);
+			s->flash_on = false;
+		}
+		close(s->flash);
+	}
 }
 
 static CFStringRef
@@ -2753,8 +4492,9 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	pthread_mutex_init(&s->lock, NULL);
 	pthread_mutex_init(&s->metadata_lock, NULL);
 	s->torch = -1;
+	s->flash = -1;
 	s->min_fps = 2;
-	s->zoom = 1;
+	s->zoom = camera->front ? 1.0f : BACK_BASE_ZOOM;      /* (the back opens at its 1x wide frame) */
 	s->af_window[0] = s->af_window[1] = 0.3f;
 	s->af_window[2] = s->af_window[3] = 0.7f;
 	s->max_fps = 30;
@@ -2800,6 +4540,12 @@ device_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		value = CFRetain(d->supported);
 	} else if (key_is(key, "SupportedSynchronizedStreamsGroups")) {
 		value = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
+	} else if (key_is(key, "HasFlash") || key_is(key, "HasTorch") || key_is(key, "TorchAvailable")) {
+		value = CFRetain(kCFBooleanTrue);
+	} else if (key_is(key, "TorchActive")) {
+		value = CFRetain(kCFBooleanFalse);
+	} else if (key_is(key, "TorchBeamWidth")) {
+		value = number_f(0);
 	} else if (key_is(key, "SupportedISPProcessionSessionTypes")) {
 		/*
 		 * (Apple's spelling.) iOS 26/27's -[BWFigCaptureDevice supportsISPProcessingSessionType:error:] asks,
@@ -2941,6 +4687,11 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 	all_streams[1] = stream[1];
 	pthread_mutex_unlock(&run_lock);
 	d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
+	/*
+	 * Do not start the back camera here.  It used to start with the device, so a front-camera
+	 * request paid for the back sensor's cold start first.  The capture graph asks for the
+	 * stream it wants; device_request_streams() starts that one (and only that one).
+	 */
 	CFRelease(stream[0]);
 	CFRelease(stream[1]);
 	*out = device;

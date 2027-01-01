@@ -2,7 +2,8 @@
 # tools/ios-hyper/phone/pull-phone.sh OUT: copy off YOUR phone (in HyperOS, USB debugging on, root through KernelSU /
 # Magisk granted to "Shell") what the build needs and cannot ship: the firmware of the modem, audio DSP, Wi-Fi/Bluetooth
 # chip and GPU, the sensor hub's files, the audio DSP's calibration database, the phone's own calibration and Wi-Fi address, the modem's file-system
-# partitions, the UEFI partition (its drivers), HyperOS' boot partition (its verification block) and the device tree.
+# partitions, the UEFI partition (its drivers), HyperOS' boot partition (its verification block), the cameras' colour
+# tuning files and the device tree.
 #
 # READ ONLY: nothing is written on the phone (every command is a cat or a tar of what is there). OUT keeps the phone's
 # paths; then: python3 tools/ios-hyper/phone/arrange-phone-files.py OUT ARRANGED.
@@ -30,6 +31,14 @@ for d in /vendor/firmware_mnt/image /vendor/firmware /odm/firmware /vendor/bt_fi
 	echo "  $d"
 	su_ "tar -cf - -C / ${d#/}" | tar -xf - -C "$OUT" || { echo "pull-phone.sh: could not copy $d" >&2; exit 1; }
 done
+# the cameras' colour tuning: HyperOS' Parameter Parser V6 tuned blobs (arrange-phone-files.py turns them into
+# camera-*.isp). Only these files, not the whole camera library directory.
+mkdir -p "$OUT/odm/lib64/camera"
+echo "  /odm/lib64/camera/com.qti.tuned.*.bin"
+su_ 'cd /odm/lib64/camera && tar -cf - com.qti.tuned.*.bin' | tar -xf - -C "$OUT/odm/lib64/camera" || {
+	echo "pull-phone.sh: could not copy the camera tuning files" >&2
+	exit 1
+}
 mkdir -p "$OUT/data/vendor/bluetooth"
 su_ 'cat /data/vendor/bluetooth/calibration.bin' > "$OUT/data/vendor/bluetooth/calibration.bin"
 
