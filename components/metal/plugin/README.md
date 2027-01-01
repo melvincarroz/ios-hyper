@@ -8,7 +8,7 @@ Here it is `components/metal/plugin/` of the kernel's tree, with its history fro
 How CoreAnimation on iOS 27 draws through it: `Documentation/metal-glass.md`. The plug-in that serves it is
 `plugin/HakiosMetalCA.m`.
 
-The Metal driver of [hakios](https://github.com/oosexgang/hakios-xnu-kernel), in C++: Metal's command model on the phone's
+The Metal driver of [hakios](https://github.com/oosexgang/hxnu-mainline-kernel), in C++: Metal's command model on the phone's
 Adreno GPU (an Adreno 7c+ Gen 3, chip id 0x06030500), through the kernel's own GPU driver (HakiosGPU), without Mesa
 in between.
 

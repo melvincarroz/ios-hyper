@@ -22,7 +22,7 @@ This repository is half of the project:
 | Repository | What |
 |---|---|
 | **hakios-xnu-kernel** (this one) | XNU patches, the EFI loader, the UEFI port, Wi-Fi, QEMU scripts, `xl`, prebuilt kernel/loader/UEFI, `common/` scripts |
-| [hakios-xnu-userland](https://github.com/oosexgang/hakios-xnu-kernel) | our init, injected libraries, launchd jobs, the APFS image builder, the scripts that take Darwin out of Apple's IPSW, Metal/Mesa work |
+| [hakios-xnu-userland](https://github.com/oosexgang/hxnu-mainline-kernel) | our init, injected libraries, launchd jobs, the APFS image builder, the scripts that take Darwin out of Apple's IPSW, Metal/Mesa work |
 
 > **No Apple files are in either repository.** `darwin165/fetch.sh` downloads the Darwin 16.5 IPSW from Apple's own CDN
 > to *your* machine and extracts what is needed there. HakiOS is an independent research project by OOSEX GANG and
